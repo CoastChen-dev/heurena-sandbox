@@ -232,6 +232,14 @@ class TestEndToEnd(unittest.TestCase):
         the evaluation's own verdict is `no_outcome`. What is being asserted
         is that the oversized object did not get through and that the refusal
         was specific rather than a generic failure.
+
+        **This case used to check only that the detail contained
+        "bad_outcome", and that was not enough.** The judge's stderr carries
+        `refused as expected: bad_outcome`, so `judge_crashed` -- with a
+        detail of `judge exited -9\\nrefused as expected: bad_outcome` --
+        passed the assertion too, and the run reported a crash for a judge
+        that did exactly what it was told. The kind is the assertion; the
+        detail string is supporting evidence.
         """
         files = self._files()
         files["judge.py"] = (
@@ -247,6 +255,8 @@ class TestEndToEnd(unittest.TestCase):
         report = self._run(self._task(key="e2e-8", files=files))
         self.assertFalse(report["ok"])
         self.assertNotIn("outcome", report, "the oversized outcome reached the server")
+        self.assertEqual(report["error"]["kind"], "no_outcome",
+                         "a judge that refused and exited 0 must not be a crash")
         self.assertIn("bad_outcome", report["error"].get("detail", ""),
                       f"the judge was not told what was wrong: {report}")
 

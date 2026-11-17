@@ -12,13 +12,26 @@ one dispatch at a time, and the packages come from `tests/fixtures`.
 
 Scenarios, in the order they are worth running:
 
-  happy        a game plays out and a winner is reported
-  crash        the judge dies; the server hears why
-  wall         the judge hangs; the wall clock fires
-  no-finish    the judge exits cleanly without deciding
-  bad-json     the judge sends something that is not a request
-  result-expired  a result arrives after its key expired
-  all          every scenario above, one after another
+  happy            a game plays out and a winner is reported
+  crash            the judge dies; the server hears why
+  wall             the judge hangs; the wall clock fires
+  no-finish        the judge exits cleanly without deciding
+  bad-json         the judge sends something that is not a request
+  bad-utf8         the judge sends a request with invalid bytes in it
+  too-many-players the judge asks for one player more than it was given
+  player-violation the player violates the line protocol
+  all              every scenario above, one after another
+
+**The 409-on-expiry rule has no scenario of its own**, because it needs a
+different server clock rather than a different judge. Pass `--grace -100` and
+every result arrives expired:
+
+    sudo python3 tools/fake_server.py --scenario happy --grace -100
+      409     key-happy                      # sandbox logs "result dropped"
+
+That is verified and is the whole end-to-end check for the drop path. The
+status-code interpretation is unit-tested separately
+(`tests/test_server.py::test_409_is_expired`).
 """
 
 from __future__ import annotations
@@ -396,6 +409,11 @@ def main() -> int:
     parser.add_argument("--all", action="store_true", help="every scenario")
     parser.add_argument("--hold", type=float, default=1.0,
                         help="how long to hold a poll with nothing to give (default 1)")
+    parser.add_argument("--grace", type=float, default=30.0,
+                        help="how long past its wall clock a key still accepts a "
+                             "result (default 30). A negative value makes every "
+                             "result arrive expired, which is how the 409 path "
+                             "gets exercised: --grace -100")
     parser.add_argument("--timeout", type=float, default=120.0,
                         help="give up after this many seconds (default 120)")
     parser.add_argument("--verbose", action="store_true", help="sandbox at debug")
@@ -417,8 +435,8 @@ def main() -> int:
               "tools/run_scenarios.sh", file=sys.stderr)
         return 2
 
-    return run(names, hold_s=args.hold, timeout_s=args.timeout,
-               verbose=args.verbose)
+    return run(names, hold_s=args.hold, grace_s=args.grace,
+               timeout_s=args.timeout, verbose=args.verbose)
 
 
 if __name__ == "__main__":
