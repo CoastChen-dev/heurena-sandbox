@@ -73,8 +73,10 @@
 | `src/heurena_sandbox/server.py` | HTTP 客户端：长轮询、交结果、退避 |
 | `src/heurena_sandbox/budget.py` | 两本账：内存 + uid 槽。**全项目唯一需要锁的地方** |
 | `src/heurena_sandbox/supervisor.py` | 主循环：轮询 → 校验 → 准入 → 开评测线程 |
-| `src/heurena_sandbox/evaluation.py` | 一次评测的全程。**最该被逐行读的模块** |
-| `src/heurena_sandbox/rpc.py` | RPC 服务端：socket、分行、UTF-8，不认识 Player |
+| `src/heurena_sandbox/evaluation.py` | 生命周期骨架：`run` / `_prepare` / `_teardown` / `_report` |
+| `src/heurena_sandbox/judge_process.py` | Judge 子进程：起 / 杀 / 等 / 退出码 / 日志尾 |
+| `src/heurena_sandbox/verdict.py` | 五步判定。**纯函数，唯一能脱离内核单测的判定逻辑** |
+| `src/heurena_sandbox/rpc.py` | RPC 服务端原语：socket、分行、UTF-8，不认识 Player |
 | `src/heurena_sandbox/rpc_client.py` | **Judge 用的客户端，也是协议常量的定义者**。自包含 |
 | `src/heurena_sandbox/watchdog.py` | 守整棵树，独立进程入口（约 40 行） |
 
