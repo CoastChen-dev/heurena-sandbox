@@ -1,0 +1,152 @@
+# CLAUDE.md — heurena-sandbox
+
+**收到一个评测包，跑完，交一个结果，或者交一个失败原因。**
+
+它**不认识**题目、规则、胜负、积分。它认识的是：代码、限额、进程、管道、资源。
+
+独立子项目，与 `unisolate/` 平级。unisolate 管一个 child 的笼子；
+ heurena-sandbox 管一次评测的全过程。它**只调 unisolate，不复制它**。
+
+当前状态：**设计完成并通过接口彩排，实现未开始**。
+
+---
+
+## 铁律
+
+全部来自实测（`docs/unisolate-缺陷反馈.md` 与开工前复核）。**违反任何一条
+都会让设计失效**——不是风格问题。
+
+| # | 铁律 | 为什么 |
+|---|---|---|
+| 1 | **不监听任何端口** | Sandbox 在 WSL 里，没有对外地址。协议方向反了，整个设计不成立 |
+| 2 | **Judge 放 `EV/judge/`，不能放 `EV/`** | `EV` 开了控制器，`subtree_control` 非空的 cgroup 拒收进程（`EBUSY`） |
+| 3 | **预算用 `cgroup.set_budget()`** | 只写 `memory.max`，child 靠换页逃逸，永不触发 OOM（实测 96 MB 里摸到 300 MB） |
+| 4 | **评测组写 `memory.oom.group=1`** | 否则内核挑一个牺牲者，可能杀错人 → rating 被内存事故污染 |
+| 5 | **判定顺序：墙钟 → `oom_group_kill` → finish → Judge 死因** | 整组 OOM 时幸存 Player 也被报 `mem_exceeded`，顺序反了会误归因 |
+| 6 | **Sandbox 自己起 watchdog 守沙箱根** | unisolate 的按 parent 保护，粒度对不上；崩了之后 Judge 无人管 |
+| 7 | **启动时 `remove_tree(<沙箱根>)`** | unisolate 的 `sweep_orphans` 只管 `child-*` / `host-*`，不管 `<eval-id>` |
+| 8 | **入口校验 `evaluationId` 和文件名** | 不可信输入直接进路径 |
+| 9 | **`killLimits.memMb` 原样写，不乘余量** | 与 Server 的语义一致 |
+| 10 | **不做分配审计** | 越权。Judge 的分配是 Judge 的事 |
+| 11 | **`outcome` ≤ 1 MB，只校验 JSON 合法性，不解析语义** | 越权；黑箱（S2） |
+| 12 | **`UNISOLATE_POOL_SIZE` 在 `import unisolate` 之前设** | `unisolate.config` 在 import 时读它，之后改无效 |
+
+依据见 §指针。
+
+---
+
+## 项目地图
+
+### 文档（顺序不能变）
+
+| 文件 | 性质 |
+|---|---|
+| `docs/协议设计.md` | **唯一协议权威**。先读术语表，再读全文 |
+| `docs/架构设计.md` | 组件、生命周期、限额、失败分类 |
+| `docs/交接.md` | 给下一个 agent 的入口与执行步骤 |
+| `docs/unisolate-缺陷反馈.md` | unisolate 两个实测缺陷（已修）。**为什么这些形状是这样**，不是待办 |
+| `../docs/决议台账.md` §三 | S1–S57。跨项目的决策，标注了哪些是「外部契约」 |
+
+依赖的外部文档：
+
+| 文件 | 为什么 |
+|---|---|
+| `../unisolate/README.md` | `spawn` / `Handle` / `Facts` / `set_budget` 的确切签名 |
+| `../unisolate/CLAUDE.md` | 铁律你不必遵守，但必须知道它怎么工作 |
+
+⚠️ **不要读** `../unisolate/src/` 的实现细节，除非你遇到接口问题。
+它是一个已完成、已测试（211 单测 + 38 e2e + 61 验收）的黑箱。
+
+### 代码（待创建）
+
+| 文件 | 职责 |
+|---|---|
+| `src/heurena_sandbox/__main__.py` | 入口：`python -m heurena_sandbox` |
+| `src/heurena_sandbox/poll.py` | 长轮询客户端 |
+| `src/heurena_sandbox/budget.py` | 预算闸门与并发 |
+| `src/heurena_sandbox/evaluation.py` | 一次评测的生命周期 |
+| `src/heurena_sandbox/rpc.py` | Unix socket + JSON 行协议（服务端） |
+| `src/heurena_sandbox/rpc_client.py` | **给 Judge 用的客户端**，起 Judge 时拷进评测目录 |
+| `src/heurena_sandbox/watchdog.py` | 守整个沙箱树 |
+| `src/heurena_sandbox/validate.py` | 入口校验（S56） |
+
+---
+
+## 工作流程
+
+### 九步（一步一个审查单元，禁止一次改一大片）
+
+| # | 做什么 | 状态 |
+|---|---|---|
+| 1 | 包骨架 + 配置 + 启动入口 | ⬜ |
+| 2 | 长轮询客户端（假 Server 可验收） | ⬜ |
+| 3 | 评测生命周期：目录 / cgroup / `judge/` / 起 Judge | ⬜ |
+| 4 | RPC 层：Unix socket + JSON 行 | ⬜ |
+| 5 | unisolate 接入：`spawn` / `read` / `write` / `wait` / `kill` | ⬜ |
+| 6 | 评测墙钟 + `cgroup.kill` + `wall_killed` | ⬜ |
+| 7 | 清理：`remove_tree` + 删目录 + 启动时全删 | ⬜ |
+| 8 | 预算与并发 | ⬜ |
+| 9 | 端到端：五子棋 Judge + 两个假 Player | ⬜ |
+
+**每步做完即停，等待审查。**
+
+### 协作纪律
+
+- 用户会**逐行审查**关键模块，代码要能被人读懂，不要为自动化牺牲可读性
+- 交付时说清「为什么这样写」，不只给结果
+- 遇到不确定的设计选择**停下来问**，不要自己发挥
+- 没有明确说「开始」，**不写实现代码**
+
+### 开发命令（WSL 内，root）
+
+```bash
+# 单元测试
+wsl -d Ubuntu-24.04 --user root -- bash -c \
+  'cd /mnt/d/Fatalis/Projects/Heurena/heurena-sandbox && python3 -m unittest discover -s tests -v'
+
+# 跑起来（需要 Server；第 2 步的假 Server 之前用不了）
+wsl -d Ubuntu-24.04 --user root -- python3 -m heurena_sandbox --help
+```
+
+⚠️ **仓库在 `/mnt` 上，代码可以直接在那里跑；但 unisolate 必须装在原生盘**
+（它已经装好了）。Sandbox 自己不受这条约束——它不 spawn chatty 进程。
+
+---
+
+## 已知陷阱
+
+写代码时一定会撞到，先知道先躲开：
+
+1. **Judge 直接进 `EV/`** → `EBUSY`。必须多一层 `judge/`
+2. **只写 `memory.max`** → 预算不生效（swap 逃逸），而且**不报错**
+3. **`memory.oom.group` 不被子 cgroup 继承** → 这是好事（Player 限额独立），别试图"修"它
+4. **整组 OOM 后幸存 Player 报 `mem_exceeded`** → 判定必须先查 `oom_group_kill`
+5. **`UNISOLATE_POOL_SIZE` 在 import 后改** → 无效
+6. **`cgroup.kill` 是异步的** → 写完 `cgroup.procs` 还是满的，要等空再 `rmdir`
+7. **`read` / `write` 都没有超时** → 终止由 Player 的 `wallMs` 保证；Judge 卡死的兜底是评测墙钟
+8. **Judge 用管道会阻塞** → stdout/stderr 直接重定向到文件
+9. **`evaluationId` 和文件名进路径** → 必须校验（S56）
+10. **`finish` 到了就定案** → 否则「发完 finish 就崩」和「发完 finish 就睡」会分到两类
+
+---
+
+## 指针
+
+**设计权威**——`docs/架构设计.md`、`docs/协议设计.md`
+
+| 铁律 | 章节 |
+|---|---|
+| 协议方向 | 协议设计 §一 |
+| Judge 在 `judge/` 层 | 架构设计 §3.1、台账 S42 |
+| 预算三行 | 架构设计 §3.1、台账 S43d |
+| `oom.group=1` | 架构设计 §三、台账 S53 |
+| 判定顺序 | 协议设计 §六、架构设计 §九 |
+| 自己的 watchdog | 协议设计 §五、台账 S52 |
+| 启动清扫 | 协议设计 §九、台账 S46 |
+| 入口校验 | 协议设计 §六·补、台账 S56 |
+
+**实测数据** → `docs/unisolate-缺陷反馈.md` 附二（cgroup kill 耗时、
+`oom.group` 不继承、watchdog 常驻内存、各种 OOM 行为）
+
+**明确不做**：监听端口、远程 kill、心跳、解析 outcome 语义、
+认识题目/规则/胜负、自己管理 WSL、自己管 Player 进程、输出总量上限。
