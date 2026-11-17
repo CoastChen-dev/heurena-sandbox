@@ -93,6 +93,8 @@ the kernel is supposed to guarantee.
 | `docs/交接.md` | start here |
 | `docs/协议设计.md` | the protocol, and why it points this way |
 | `docs/架构设计.md` | components, lifecycle, limits, failure classes |
+| `docs/模块设计.md` | code layout: modules, threads, dependency direction |
+| `docs/Judge怎么写.md` | writing a judge: structure, lifecycle, the four ways it can end |
 | `docs/unisolate-缺陷反馈.md` | two measured defects in unisolate, and what they shaped |
 | `CLAUDE.md` | the rules for working in this repo |
 
