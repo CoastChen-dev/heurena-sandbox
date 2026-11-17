@@ -1,25 +1,37 @@
 #!/usr/bin/env python3
-"""Two limit probes the attack suite cannot make.
+"""Does procLimit actually bound threads and processes? Swept, not sampled.
 
-The attack cases assert on outcomes -- "the player stopped", "the status is
-mem_exceeded". They cannot say *which* limit stopped it, because by the time
-the outcome is assembled the losing limit has already won. These probes run
-one limit at a time, with the others set wide enough not to compete, so the
-number in the output is attributable.
+The attack suite asserts outcomes -- "the player stopped", "the status is
+mem_exceeded". It cannot say *which* limit stopped it, because by the time the
+outcome is assembled the losing limit has already won. The thread-bomb case is
+the clearest example: it reports cpu_exceeded, so it never shows whether
+pids.max counts threads at all.
 
-  threads   does pids.max count threads, and at what number
-  forks     does pids.max count forked processes, and at what number
+This probe answers that by making every other limit unable to win and sweeping
+procLimit. One number proves little -- 7 threads from procLimit 8 could be a
+coincidence, an RLIMIT_NPROC, or a stack-memory ceiling. Five numbers that
+follow the input cannot.
 
-    sudo python3 tools/limit_probe.py            # both
+Three independent readings have to agree for each row:
+
+  pids.max          what the kernel was told
+  peak pids.current the kernel's own count of tasks alive at the peak
+  threads N         what the child could start before EAGAIN
+
+    sudo python3 tools/limit_probe.py            # both sweeps
     sudo python3 tools/limit_probe.py threads
+    sudo python3 tools/limit_probe.py forks
 
-Why this exists: `docs/测试报告.md` §3.3 says the thread-bomb case does *not*
-prove that pids.max counts threads, because cpuMs wins first. These are the
-measurements behind that claim. Without them the report would be asserting
-something no test in the repository shows.
+**The cgroup tree has three levels, and the limit is at the bottom:**
 
-Not part of the attack suite: these are one-time measurements of kernel
-behaviour, not regressions of sandbox code.
+    EV/                 the evaluation; controllers on, holds no process
+      host-<id>/        one per spawn call
+        child-<uid>-<n>/  the leaf; pids.max lives here
+
+Reading EV/pids.max gives "max" and looks like no limit at all.
+
+Not part of `unittest discover`: this measures kernel behaviour once, not a
+regression of sandbox code. It is the evidence behind docs/测试报告.md §3.3.
 """
 
 from __future__ import annotations
@@ -27,6 +39,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -37,84 +50,158 @@ os.environ.setdefault("UNISOLATE_POOL_SIZE", "32")
 from unisolate import cgroup                          # noqa: E402
 import unisolate                                      # noqa: E402
 
-#: Deliberately 8: the suite uses 8, and a mismatch between this and the
-#: constant in the report is exactly the kind of thing that goes unnoticed.
-PROC_LIMIT = 8
+#: The values swept. Includes the 8 the attack suite uses, so the report can
+#: quote a row that matches the case it is talking about, plus values on both
+#: sides of it.
+SWEEP = (2, 4, 8, 16, 32)
 
-#: Wide enough that it cannot be what stops the child. Both probes below are
-#: about procLimit, so every other limit has to be out of the way.
-LOOSE = {"wallMs": 10_000, "cpuMs": 5_000, "memMb": 128,
-         "procLimit": PROC_LIMIT}
+#: Wide enough that neither can be what stops the child. Both probes are about
+#: procLimit, so every other limit has to be out of the way. `cpuMs` matters
+#: most: the thread probe sleeps precisely so cpuMs never fires, which is the
+#: confound that makes the attack case unable to answer this question.
+LIMITS = {"wallMs": 15_000, "cpuMs": 10_000, "memMb": 128, "procLimit": 0}
 
 
 THREAD_CODE = """\
 import sys, threading, time
 
-def burn():
-    x = 0
-    while True:
-        x += 1
+def idle():
+    time.sleep(30)
 
 n = 0
+err = ''
 try:
-    for _ in range(500):
-        threading.Thread(target=burn, daemon=True).start()
+    for _ in range(200):
+        threading.Thread(target=idle, daemon=True).start()
         n += 1
 except RuntimeError as e:
     # pthread_create returned EAGAIN. Not a Python-imposed ceiling: the
     # kernel refused, which is pids.max.
-    print('RuntimeError at %d: %s' % (n, e), file=sys.stderr, flush=True)
-print('started %d' % n, file=sys.stderr, flush=True)
-time.sleep(10)
+    err = str(e)
+print('threads %d err %s' % (n, err), file=sys.stderr, flush=True)
+time.sleep(3)
 """
 
 FORK_CODE = """\
 import os, sys, time
 
 n = 0
+err = ''
 try:
-    while n < 100:
+    while n < 200:
         pid = os.fork()
         if pid == 0:
             time.sleep(30)
             os._exit(0)
         n += 1
 except OSError as e:
-    print('OSError at %d: %s' % (n, e), file=sys.stderr, flush=True)
-print('forked %d' % n, file=sys.stderr, flush=True)
-time.sleep(2)
+    err = str(e)
+print('forks %d err %s' % (n, err), file=sys.stderr, flush=True)
+time.sleep(3)
 """
 
 
-def run_probe(name: str, code: str) -> int:
-    ev = cgroup.create_group(f"/sys/fs/cgroup/unisolate/probe-{name}")
+def _read(path: str) -> str:
     try:
-        cgroup.set_budget(ev, mem_mb=LOOSE["memMb"])
+        with open(path) as f:
+            return f.read().strip()
+    except OSError as e:
+        return f"<{e.strerror}>"
+
+
+def _leaves(ev: str) -> list[str]:
+    """The child-*/ directories. pids.max is there, not at EV or host-*."""
+    found = []
+    for host in sorted(os.listdir(ev)):
+        if not host.startswith("host-"):
+            continue
+        host_path = os.path.join(ev, host)
+        if not os.path.isdir(host_path):
+            continue
+        for leaf in sorted(os.listdir(host_path)):
+            leaf_path = os.path.join(host_path, leaf)
+            if os.path.isdir(leaf_path) and leaf.startswith("child-"):
+                found.append(leaf_path)
+    return found
+
+
+def one(name: str, code: str, proc_limit: int) -> dict:
+    """One child at one procLimit, with all three readings."""
+    ev = cgroup.create_group(f"/sys/fs/cgroup/unisolate/probe-{name}-{proc_limit}")
+    try:
+        cgroup.set_budget(ev, mem_mb=256)
+        limits = dict(LIMITS, procLimit=proc_limit)
         handle = unisolate.spawn(
             files={"m.py": code},
             command=["python3", "-I", "-u", "m.py"],
-            limits=LOOSE,
+            limits=limits,
             cgroup_parent=ev)
+
+        # Sample pids.current while the child is building its threads/children.
+        # The peak is the interesting number: the limit is what it may not
+        # exceed.
+        peak_current = 0
+        seen_max = "<none>"
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            for leaf in _leaves(ev):
+                cur = _read(os.path.join(leaf, "pids.current"))
+                if cur.isdigit():
+                    peak_current = max(peak_current, int(cur))
+                seen_max = _read(os.path.join(leaf, "pids.max"))
+            time.sleep(0.02)
+
         facts = handle.wait()
-        stderr = handle.stderr_stream().decode("utf-8", "replace").strip()
-
-        print(f"\n{name}   procLimit={PROC_LIMIT}")
-        print(f"  status  {facts.status.value}")
-        for line in stderr.splitlines():
-            print(f"  said    {line}")
-
-        # The arithmetic this probe exists to check: the parent plus its
-        # children should account for procLimit exactly.
-        for line in stderr.splitlines():
-            if "at " in line:
-                n = int(line.split("at ", 1)[1].split(":", 1)[0])
-                print(f"  → {n} children + 1 parent = {n + 1} "
-                      f"(procLimit {PROC_LIMIT}); "
-                      f"the next one was refused")
-                return 0 if n + 1 == PROC_LIMIT else 1
-        return 1
+        return {
+            "procLimit": proc_limit,
+            "pids.max": seen_max,
+            "peak_current": peak_current,
+            "status": facts.status.value,
+            "said": handle.stderr_stream().decode("utf-8", "replace").strip(),
+        }
     finally:
         cgroup.remove_tree(ev)
+
+
+def sweep(name: str, code: str, noun: str) -> int:
+    header = (f"\n{name}\n"
+              f"{'procLimit':>10} {'pids.max':>9} {'peak pids.current':>18} "
+              f"{'status':>12}  said")
+    print(header)
+    print("-" * (len(header) - len(name) - 2))
+
+    bad = 0
+    for limit in SWEEP:
+        r = one(name, code, limit)
+
+        # The claim under test: procLimit tasks in total. One is the program
+        # itself, so it gets to create limit-1 of whatever it is creating.
+        want_children = limit - 1
+        said = r["said"]
+        got = (said.split(f"{noun} ", 1)[1].split(" ", 1)[0]
+               if f"{noun} " in said else "?")
+
+        print(f"{r['procLimit']:>10} {r['pids.max']:>9} "
+              f"{r['peak_current']:>18} {r['status']:>12}  {said}")
+
+        if got != str(want_children):
+            print(f"           ^ MISMATCH: expected {want_children} {noun}, got {got}")
+            bad += 1
+        if r["pids.max"] != str(limit):
+            print(f"           ^ pids.max is {r['pids.max']!r}, asked for {limit}")
+            bad += 1
+        if r["peak_current"] != limit:
+            print(f"           ^ peak pids.current is {r['peak_current']}, "
+                  f"expected {limit} (self + {want_children} {noun})")
+            bad += 1
+
+    print()
+    if bad:
+        print(f"  FAIL: {bad} mismatch(es)")
+    else:
+        print(f"  PASS: {noun} follow procLimit at all {len(SWEEP)} values, "
+              f"and pids.current agrees")
+    return 1 if bad else 0
 
 
 def main() -> int:
@@ -131,9 +218,9 @@ def main() -> int:
 
     bad = 0
     if args.which in ("both", "threads"):
-        bad += run_probe("threads", THREAD_CODE)
+        bad += sweep("threads", THREAD_CODE, "threads")
     if args.which in ("both", "forks"):
-        bad += run_probe("forks", FORK_CODE)
+        bad += sweep("forks", FORK_CODE, "forks")
     return 1 if bad else 0
 
 
