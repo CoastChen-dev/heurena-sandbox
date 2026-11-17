@@ -55,6 +55,12 @@ class Supervisor:
         self._watchdog_proc = None
         self._watchdog_write_fd = -1
 
+        #: Why the loop stopped, when the reason matters to the exit code.
+        #: A rejected token is not a normal stop -- it means the operator has
+        #: a credential problem, and a zero exit would hide it from whatever
+        #: started this process.
+        self._fatal: str | None = None
+
     # --- lifecycle --------------------------------------------------------
 
     def run(self) -> int:
@@ -73,6 +79,8 @@ class Supervisor:
         finally:
             self._shutdown()
 
+        if self._fatal:
+            return 4
         return 0
 
     def _loop(self) -> None:
@@ -85,7 +93,8 @@ class Supervisor:
           refused    this task does not fit; tell the server and back off
         """
         while not self._stop.is_set():
-            result = self._server.poll(config.POLL_READ_TIMEOUT_S)
+            result = self._server.poll(config.POLL_READ_TIMEOUT_S,
+                                       should_stop=self._stop.is_set)
 
             if result.work is None:
                 if result.unauthorized:
@@ -96,6 +105,7 @@ class Supervisor:
                         "server rejected the device token. Check %s against the "
                         "server's sandbox whitelist. Stopping.",
                         config.TOKEN_FILE)
+                    self._fatal = "token rejected"
                     self._stop.set()
                     return
                 if result.empty:
@@ -287,20 +297,21 @@ class Supervisor:
 
         if alive:
             self._log.info("stopping %d evaluation(s)", len(alive))
-            try:
-                from unisolate import cgroup
-                cgroup.remove_tree(self._sandbox_root)
-            except Exception as e:              # noqa: BLE001
-                self._log.error("could not clear %s: %s", self._sandbox_root, e)
-
+            # Kill the whole tree first: an evaluation thread blocked in
+            # select is released by its socket closing, which this does.
+            self._remove_cgroup_tree()
             for thread in alive:
                 thread.join(timeout=config.JUDGE_KILL_WAIT_S + 2.0)
+        else:
+            # No evaluations, but the tree still exists -- and the watchdog
+            # exits when its tree is gone. Removing it here is what lets the
+            # watchdog see its cue, so this is not tidiness.
+            self._remove_cgroup_tree()
 
         _quiet_rmtree(self._tmp_root)
 
-        # The tree is gone, which is the watchdog's "nothing to guard" signal;
-        # give it a moment to notice and exit rather than leaving an orphan
-        # process behind.
+        # With the tree gone, the watchdog has nothing to guard and exits on
+        # its next check. Give it a moment rather than leaving an orphan.
         proc = self._watchdog_proc
         if proc is not None:
             try:
@@ -310,8 +321,21 @@ class Supervisor:
                     proc.kill()
                 except Exception:               # noqa: BLE001
                     pass
+                proc.wait(timeout=2.0)
 
         self._log.info("stopped")
+
+    def _remove_cgroup_tree(self) -> None:
+        """Remove our cgroup tree, whether or not anything is running in it."""
+        if not os.path.isdir(self._sandbox_root):
+            return
+        try:
+            from unisolate import cgroup
+            if not cgroup.remove_tree(self._sandbox_root):
+                self._log.warning("%s could not be removed; something is still "
+                                  "in it", self._sandbox_root)
+        except Exception as e:                  # noqa: BLE001
+            self._log.error("could not clear %s: %s", self._sandbox_root, e)
 
     # --- helpers ----------------------------------------------------------
 
@@ -325,17 +349,25 @@ class Supervisor:
         Never gives up: this host is meant to stay up (U4), and a server
         restart lasting longer than half a minute should not require someone
         to log in and start the judging machine again.
+
+        Retries use a short poll timeout, not the normal one. The normal hold
+        is 35 seconds, so a shutdown arriving while a retry is in flight would
+        wait that long before the loop noticed the stop flag -- and Ctrl-C
+        taking half a minute is not acceptable.
         """
         for delay in config.RETRY_DELAYS_S:
             self._log.warning("poll failed; retrying in %ds", delay)
             self._sleep(delay)
             if self._stop.is_set():
                 return
-            result = self._server.poll(config.POLL_READ_TIMEOUT_S)
+            result = self._server.poll(config.RETRY_POLL_TIMEOUT_S)
+            if self._stop.is_set():
+                return
             if result.work is not None:
                 self._handle(result.work)
                 return
             if result.unauthorized:
+                self._fatal = "token rejected"
                 self._stop.set()
                 return
             if result.empty:
@@ -347,11 +379,14 @@ class Supervisor:
             self._sleep(config.SLOW_RETRY_S)
             if self._stop.is_set():
                 return
-            result = self._server.poll(config.POLL_READ_TIMEOUT_S)
+            result = self._server.poll(config.RETRY_POLL_TIMEOUT_S)
+            if self._stop.is_set():
+                return
             if result.work is not None:
                 self._handle(result.work)
                 return
             if result.unauthorized:
+                self._fatal = "token rejected"
                 self._stop.set()
                 return
             if result.empty:

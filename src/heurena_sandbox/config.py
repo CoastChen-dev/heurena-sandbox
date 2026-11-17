@@ -78,6 +78,18 @@ POLL_HOLD_S = 30
 #: looks like a network failure. 35 > 30.
 POLL_READ_TIMEOUT_S = 35
 
+#: ④ Connecting must fail fast. On some hosts a connect to a port with
+#: nothing listening stalls until the timeout rather than being refused --
+#: measured: 30 s on WSL against 127.0.0.1:9. If that were the poll window, a
+#: shutdown would wait it out, and there is no socket to select on until the
+#: connect returns.
+CONNECT_TIMEOUT_S = 3.0
+
+#: ④ During a retry the poll must not hold for the full window, or a stop
+#: signal would wait out the whole backoff before the loop noticed. Short
+#: enough to be responsive, long enough not to hammer a server that is up.
+RETRY_POLL_TIMEOUT_S = 3.0
+
 #: ⑤ Backoff for /result and for long-poll failures: 1/2/4/8/16, five tries.
 RETRY_DELAYS_S = (1, 2, 4, 8, 16)
 

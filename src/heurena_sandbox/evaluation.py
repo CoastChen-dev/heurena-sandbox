@@ -58,7 +58,7 @@ class Evaluation:
 
         self._ops: handlers.Handlers | None = None
         self._deadline: float = 0.0
-        self._http_date: str | None = None      # the dispatch's Date header
+        self._dispatched_at: float | None = None  # unix time of dispatch
 
     # --- entry ------------------------------------------------------------
 
@@ -167,8 +167,8 @@ class Evaluation:
         self._rpc = rpc.RpcServer(socket_path)
         self._rpc.listen()
 
-        self._deadline = _deadline_from(self._task, self._http_date)
-        if self._http_date is None:
+        self._deadline = _deadline_from(self._task, self._dispatched_at)
+        if self._dispatched_at is None:
             self._log.warning(
                 "no usable Date header; the wall clock for %s starts now "
                 "instead of at dispatch, so a wall_killed result may arrive "
@@ -453,9 +453,14 @@ class Evaluation:
     def _key(self) -> str:
         return self._task.key
 
-    def set_dispatched_at(self, http_date: str | None) -> None:
-        """Give this evaluation the dispatch's Date header before it runs."""
-        self._http_date = http_date
+    def set_dispatched_at(self, dispatched_at: float | None) -> None:
+        """Give this evaluation the server's dispatch time before it runs.
+
+        A unix timestamp, already parsed from the `Date` header by
+        `server.py`. None means the header was missing, and the wall clock
+        will start late -- the caller logs that.
+        """
+        self._dispatched_at = dispatched_at
 
 
 class _ServeResult:
@@ -496,7 +501,7 @@ class _Refused(Exception):
 # --- helpers ---------------------------------------------------------------
 
 
-def _deadline_from(task: validate.Task, http_date: str | None) -> float:
+def _deadline_from(task: validate.Task, dispatched_at: float | None) -> float:
     """The evaluation's wall clock, as a monotonic instant.
 
     The zero point is the server's dispatch, not our receipt of the task. If
@@ -504,24 +509,29 @@ def _deadline_from(task: validate.Task, http_date: str | None) -> float:
     later than the server's key expiry, and every `wall_killed` result would
     arrive a hop too late to be accepted.
 
-    `Date` gives second granularity. Against a wall clock measured in tens of
-    seconds that is plenty, and it is the one thing in this system that has to
-    be aligned across machines.
+    `dispatched_at` is a unix timestamp already parsed from the response's
+    `Date` header by `server.py` -- one place converts, and this is not it.
+    Second granularity is what `Date` offers, which is plenty against a wall
+    clock measured in tens of seconds.
 
-    A missing header degrades to counting from now -- the old, slightly
+    A missing timestamp degrades to counting from now: the old, slightly
     generous behaviour. The caller logs it, because it means a wall-killed
     result may miss its window.
     """
     window = task.wall_ms / 1000.0
     elapsed = 0.0
-    if http_date is not None:
-        import email.utils
+    if dispatched_at is not None:
         try:
-            parsed = email.utils.parsedate_to_datetime(http_date)
-            elapsed = max(0.0, time.time() - parsed.timestamp())
-        except (TypeError, ValueError, OverflowError, OSError):
+            elapsed = max(0.0, time.time() - float(dispatched_at))
+        except (TypeError, ValueError):
             elapsed = 0.0
     return time.monotonic() + window - elapsed
+
+
+def _describe(exc: BaseException) -> str:
+    """A one-line description of an exception, for a JSON detail field."""
+    text = f"{type(exc).__name__}: {exc}"
+    return text if len(text) <= 400 else text[:397] + "..."
 
 
 def _read_snapshot(ev_cgroup: str) -> verdict.Snapshot:

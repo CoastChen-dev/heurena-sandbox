@@ -37,7 +37,11 @@ class _Handler(BaseHTTPRequestHandler):
         status = behaviour.get("status", 200)
         body = behaviour.get("body")
 
-        self.send_response(status)
+        # send_response_only, not send_response: the latter injects its own
+        # Date header, and two Date headers means the client may read the one
+        # we did not write.
+        self.send_response_only(status)
+        self.send_header("Server", "test")
         self.send_header("Date", email.utils.formatdate(usegmt=True))
         if body is not None:
             raw = json.dumps(body).encode()
@@ -53,7 +57,9 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         self.server.last_body = json.loads(self.rfile.read(length) or b"{}")
         self.server.last_auth = self.headers.get("Authorization")
-        self.send_response(behaviour.get("status", 200))
+        self.send_response_only(behaviour.get("status", 200))
+        self.send_header("Server", "test")
+        self.send_header("Date", email.utils.formatdate(usegmt=True))
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -195,7 +201,8 @@ class _RawHandler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        self.send_response(self.status)
+        self.send_response_only(self.status)
+        self.send_header("Server", "test")
         self.send_header("Date", email.utils.formatdate(usegmt=True))
         self.send_header("Content-Length", str(len(self.body)))
         self.end_headers()

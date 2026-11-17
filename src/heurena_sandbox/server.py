@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import email.utils
 import json
+import select
 import time
 import urllib.error
 import urllib.request
@@ -96,38 +97,101 @@ class Server:
 
     # --- work -------------------------------------------------------------
 
-    def poll(self, timeout_s: float = config.POLL_READ_TIMEOUT_S) -> PollResult:
+    def poll(self, timeout_s: float = config.POLL_READ_TIMEOUT_S,
+             should_stop=None) -> PollResult:
         """One long-poll attempt.
 
         200 with a body -> work. 204 -> empty (server had nothing). 401 ->
         unauthorized. Anything else, a timeout, or a connection error -> gone.
         The caller decides what to do about each.
+
+        **`should_stop` makes the hold interruptible.** The server holds this
+        request for up to 30 seconds, and `urlopen` has no way to notice a
+        shutdown signal while it waits -- which would make Ctrl-C on an idle
+        sandbox take the better part of a minute to take effect. With a
+        callback, the wait is done in slices, and a stop in the middle returns
+        `gone` with the connection dropped: the in-flight poll is abandoned,
+        which is exactly right, because nobody is listening for the answer.
+
+        `urllib` cannot do this, so the request is written against
+        `http.client` directly. That is the cost of an interruptible hold; the
+        rest of the method is the same three-way interpretation.
         """
-        request = urllib.request.Request(
-            f"{self._base}/api/sandbox/work",
-            headers=self._headers(),
-            method="GET")
+        import http.client
+        import socket as socket_mod
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(self._base)
+        host = parts.hostname or "127.0.0.1"
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        path = (parts.path or "") + "/api/sandbox/work"
+
+        conn_class = (http.client.HTTPSConnection if parts.scheme == "https"
+                      else http.client.HTTPConnection)
+
+        # Connect with a short timeout, then lengthen it for the read.
+        #
+        # This is not premature optimisation of an unlikely case. On some
+        # hosts -- WSL against a port with nothing listening is one -- the
+        # connect does not fail fast, it stalls until the timeout expires. If
+        # that timeout were the poll window, a shutdown would wait 35 seconds
+        # before the loop noticed, and `conn.sock` is None until the connect
+        # returns, so there is no socket to select on in the meantime.
+        conn = conn_class(host, port, timeout=config.CONNECT_TIMEOUT_S)
 
         try:
-            with urllib.request.urlopen(request, timeout=timeout_s) as response:
-                date = response.headers.get(DATE_HEADER)
-                raw = response.read()
-                if not raw:
-                    return PollResult(empty=True)
-                try:
-                    body = json.loads(raw)
-                except ValueError:
-                    return PollResult(gone=True)     # unreadable is not empty
-                return PollResult(work=Work(body=body, dispatched_at=_parse_date(date)))
+            conn.connect()
+            if should_stop is not None and should_stop():
+                return PollResult(gone=True)
 
-        except urllib.error.HTTPError as e:
-            if e.code == 204:
+            conn.request("GET", path, headers=self._headers())
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout_s)
+
+            deadline = time.monotonic() + timeout_s
+            sock = conn.sock
+
+            if should_stop is not None and sock is not None:
+                # Wait for the response headers in slices so a stop can land.
+                while True:
+                    if should_stop():
+                        return PollResult(gone=True)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return PollResult(gone=True)
+                    ready, _, _ = select.select(
+                        [sock], [], [], min(config.SELECT_TICK_S, remaining))
+                    if ready:
+                        break
+
+            response = conn.getresponse()
+            date = response.getheader(DATE_HEADER)
+            raw = response.read()
+
+            if response.status == 204:
                 return PollResult(empty=True)
-            if e.code == 401:
+            if response.status == 401:
                 return PollResult(unauthorized=True)
+            if response.status != 200:
+                return PollResult(gone=True)
+            if not raw:
+                return PollResult(empty=True)
+
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                return PollResult(gone=True)     # unreadable is not empty
+
+            return PollResult(work=Work(body=body, dispatched_at=_parse_date(date)))
+
+        except (OSError, http.client.HTTPException, TimeoutError,
+                socket_mod.timeout):
             return PollResult(gone=True)
-        except (urllib.error.URLError, TimeoutError, OSError):
-            return PollResult(gone=True)
+        finally:
+            try:
+                conn.close()
+            except Exception:                   # noqa: BLE001
+                pass
 
     # --- result -----------------------------------------------------------
 
