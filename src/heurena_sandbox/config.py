@@ -105,6 +105,18 @@ REFUSE_BACKOFF_S = 5
 #: its own files, then SIGKILL: it has nothing left to contribute.
 JUDGE_EXIT_GRACE_S = 1.0
 
+#: ⑨ How long to let a judge that is *already exiting* finish on its own before
+#: deciding it is still running and killing it. Not the ⑨ grace above: that one
+#: is the reap wait after a kill has been sent, this one is the window before
+#: one is sent at all. Without it, a judge that called `sys.exit` but whose
+#: interpreter is still tearing down gets SIGKILLed in that window, and a clean
+#: exit 0 is rewritten as -9 -- which the verdict then reports as a crash.
+#:
+#: 0.2 s covers CPython shutdown (flush, atexit, GC) with wide margin. Erring
+#: long costs a fifth of a second on a task whose judge already refused; erring
+#: short mislabels a healthy judge as crashed.
+JUDGE_EXIT_WINDOW_S = 0.2
+
 #: ⑩ After the wall clock fires, SIGKILL is immediate but reaping is not.
 #: Matches unisolate's own REAP_TIMEOUT_S.
 JUDGE_KILL_WAIT_S = 5.0

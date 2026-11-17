@@ -17,6 +17,14 @@ end, not the beginning.
 judge is still running (`--show-token` no, but the failure path yes: a crash is
 reported with its tail attached). A pipe plus a drain thread gives that. A
 file would need seeking and truncation, and would grow on disk in between.
+
+**Why an exit window before the kill.** `poll()` returns `None` for as long as
+the child exists, and a child that called `sys.exit` still exists while its
+interpreter tears down. Signalling in that window rewrites a clean exit 0 into
+-9, and `verdict` then reports a crash for a judge that did exactly what it was
+told. Measured on the `judge-huge-outcome` attack case, which refused a 3 MB
+outcome, printed `refused bad_outcome`, exited 0 -- and was reported
+`judge_crashed`. See `kill_then_reap`.
 """
 
 from __future__ import annotations
@@ -186,17 +194,23 @@ class JudgeProcess:
     def kill_then_reap(self, grace_s: float) -> int | None:
         """End the judge if it is still running, then collect it.
 
-        `grace_s` is how long to wait for the reaping, not a delay before
-        killing: SIGKILL goes out immediately. Waiting matters because a
-        cgroup with a live task in it refuses removal with EBUSY, and the
-        caller is about to remove one.
+        `grace_s` is how long to wait for the reaping once a kill has been
+        sent, not a delay before sending it. Waiting matters because a cgroup
+        with a live task in it refuses removal with EBUSY, and the caller is
+        about to remove one.
 
         **An already-exited judge is not signalled.** Its pid may have been
         reused by anything on the machine, and killing the process group of a
-        pid we no longer own would hit an unrelated process. `poll()` first,
-        then signal only if it is genuinely still alive -- which also means a
-        judge that exited cleanly keeps its real exit code instead of being
-        rewritten to -9.
+        pid we no longer own would hit an unrelated process.
+
+        There is a window between a judge deciding to exit and `poll()` seeing
+        it: it has called `sys.exit`, the interpreter is tearing down, and
+        `poll()` still says "running". Signalling in that window rewrites a
+        clean exit into -9, and the verdict then reports a crash for a judge
+        that did exactly what it was told. So before signalling, give the
+        process `JUDGE_EXIT_WINDOW_S` to finish on its own -- short, because a
+        judge that was going to exit has already started; long enough to cover
+        interpreter shutdown.
 
         Returns the exit status, or None if even SIGKILL did not produce a
         reapable process -- which means the machine is in a bad state and the
@@ -205,7 +219,14 @@ class JudgeProcess:
         if self._proc is None:
             return self.exit_status
 
-        if self._proc.poll() is None:           # only if genuinely running
+        # Give a judge that is already on its way out the chance to finish.
+        if self._proc.poll() is None:
+            try:
+                self._proc.wait(timeout=config.JUDGE_EXIT_WINDOW_S)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if self._proc.poll() is None:           # still genuinely running
             try:
                 os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
