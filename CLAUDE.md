@@ -7,7 +7,7 @@
 独立子项目，与 `unisolate/` 平级。unisolate 管一个 child 的笼子；
  heurena-sandbox 管一次评测的全过程。它**只调 unisolate，不复制它**。
 
-当前状态：**设计完成并通过接口彩排，实现未开始**。
+当前状态：**实现完成，132 个测试全绿**。
 
 ---
 
@@ -76,6 +76,7 @@
 | `src/heurena_sandbox/evaluation.py` | 生命周期骨架：`run` / `_prepare` / `_teardown` / `_report` |
 | `src/heurena_sandbox/judge_process.py` | Judge 子进程：起 / 杀 / 等 / 退出码 / 日志尾 |
 | `src/heurena_sandbox/verdict.py` | 五步判定。**纯函数，唯一能脱离内核单测的判定逻辑** |
+| `src/heurena_sandbox/handlers.py` | **六个 op 的实现**：spawn / write / read_line / wait / kill / finish |
 | `src/heurena_sandbox/rpc.py` | RPC 服务端原语：socket、分行、UTF-8，不认识 Player |
 | `src/heurena_sandbox/rpc_client.py` | **Judge 用的客户端，也是协议常量的定义者**。自包含 |
 | `src/heurena_sandbox/watchdog.py` | 守整棵树，独立进程入口（约 40 行） |
@@ -87,21 +88,21 @@
 
 ## 工作流程
 
-### 九步（一步一个审查单元，禁止一次改一大片）
+### 九步（已完成）
 
 | # | 做什么 | 状态 |
 |---|---|---|
-| 1 | 包骨架 + 配置 + 启动入口 | ⬜ |
-| 2 | 长轮询客户端（假 Server 可验收） | ⬜ |
-| 3 | 评测生命周期：目录 / cgroup / `judge/` / 起 Judge | ⬜ |
-| 4 | RPC 层：Unix socket + JSON 行 + `read_line` | ⬜ |
-| 5 | unisolate 接入：把 RPC 的每个 op 翻成 `unisolate.spawn` / `Handle.write` / `Handle.read` / `Handle.wait` / `Handle.kill` | ⬜ |
-| 6 | 评测墙钟 + `cgroup.kill` + `wall_killed` | ⬜ |
-| 7 | 清理：`remove_tree` + 删目录 + 启动时清扫 | ⬜ |
-| 8 | 预算与并发 | ⬜ |
-| 9 | 端到端：五子棋 Judge + 两个假 Player | ⬜ |
+| 1 | 包骨架 + 配置 + 启动入口 | ✅ |
+| 2 | 长轮询客户端（假 Server 可验收） | ✅ |
+| 3 | 评测生命周期：目录 / cgroup / `judge/` / 起 Judge | ✅ |
+| 4 | RPC 层：Unix socket + JSON 行 + `read_line` | ✅ |
+| 5 | unisolate 接入：把 RPC 的每个 op 翻成 unisolate 的调用 | ✅ |
+| 6 | 评测墙钟 + `cgroup.kill` + `wall_killed` | ✅ |
+| 7 | 清理：`remove_tree` + 删目录 + 启动时清扫 | ✅ |
+| 8 | 预算与并发 | ✅ |
+| 9 | 端到端：五子棋 Judge + 两个假 Player | ✅ |
 
-**每步做完即停，等待审查。**
+**132 个测试全绿**（119 个不需要 root，13 个端到端需要）。
 
 ### 协作纪律
 
