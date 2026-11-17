@@ -50,7 +50,7 @@ Server          │  heurena-sandbox                    │
 ## The evaluation shape
 
 ```python
-EV = f"{sandbox_root}/{evaluation_id}"
+EV = f"{sandbox_root}/{key}"
 
 cgroup.create_group(EV)
 cgroup.set_budget(EV, kill_limits["memMb"])    # memory.max + memory.swap.max=0

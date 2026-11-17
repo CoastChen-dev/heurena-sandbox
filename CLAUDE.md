@@ -24,12 +24,13 @@
 | 4 | **评测组写 `memory.oom.group=1`** | 否则内核挑一个牺牲者，可能杀错人 → rating 被内存事故污染 |
 | 5 | **判定顺序：墙钟 → `oom_group_kill` → finish → Judge 死因** | 整组 OOM 时幸存 Player 也被报 `mem_exceeded`，顺序反了会误归因 |
 | 6 | **Sandbox 自己起 watchdog 守沙箱根** | unisolate 的按 parent 保护，粒度对不上；崩了之后 Judge 无人管 |
-| 7 | **启动时 `remove_tree(<沙箱根>)`** | unisolate 的 `sweep_orphans` 只管 `child-*` / `host-*`，不管 `<eval-id>` |
-| 8 | **入口校验 `evaluationId` 和文件名** | 不可信输入直接进路径 |
+| 7 | **启动时 `remove_tree(<沙箱根>)`** | unisolate 的 `sweep_orphans` 只管 `child-*` / `host-*`，不管 `<key>` |
+| 8 | **入口校验 `key` 和文件名** | 不可信输入直接进路径；`evaluationId` 只做标签，但也要校验 |
 | 9 | **`killLimits.memMb` 原样写，不乘余量** | 与 Server 的语义一致 |
 | 10 | **不做分配审计** | 越权。Judge 的分配是 Judge 的事 |
 | 11 | **`outcome` ≤ 1 MB，只校验 JSON 合法性，不解析语义** | 越权；黑箱（S2） |
 | 12 | **`UNISOLATE_POOL_SIZE` 在 `import unisolate` 之前设** | `unisolate.config` 在 import 时读它，之后改无效 |
+| 13 | **`spawn.limits` 四个字段全部必填，不许「不限」** | unisolate 把 `cpuMs`/`procLimit` 设为可选，但「不限」的后果实测不成立：无 PID 命名空间，fork 直接占宿主 PID 表 |
 
 依据见 §指针。
 
@@ -42,10 +43,11 @@
 | 文件 | 性质 |
 |---|---|
 | `docs/协议设计.md` | **唯一协议权威**。先读术语表，再读全文 |
-| `docs/架构设计.md` | 组件、生命周期、限额、失败分类 |
+| `docs/架构设计.md` | 概念层：组件、生命周期、限额、失败分类 |
+| `docs/模块设计.md` | **代码层：模块切分、线程模型、依赖方向** |
 | `docs/交接.md` | 给下一个 agent 的入口与执行步骤 |
 | `docs/unisolate-缺陷反馈.md` | unisolate 两个实测缺陷（已修）。**为什么这些形状是这样**，不是待办 |
-| `../docs/决议台账.md` §三 | S1–S57。跨项目的决策，标注了哪些是「外部契约」 |
+| `../docs/决议台账.md` §三 | S1–S75。跨项目的决策，标注了哪些是「外部契约」 |
 
 依赖的外部文档：
 
@@ -59,16 +61,24 @@
 
 ### 代码（待创建）
 
+**模块边界、线程模型、依赖方向** → `docs/模块设计.md`。这里只是一张速查表。
+
 | 文件 | 职责 |
 |---|---|
-| `src/heurena_sandbox/__main__.py` | 入口：`python -m heurena_sandbox` |
-| `src/heurena_sandbox/poll.py` | 长轮询客户端 |
-| `src/heurena_sandbox/budget.py` | 预算闸门与并发 |
-| `src/heurena_sandbox/evaluation.py` | 一次评测的生命周期 |
-| `src/heurena_sandbox/rpc.py` | Unix socket + JSON 行协议（服务端） |
-| `src/heurena_sandbox/rpc_client.py` | **给 Judge 用的客户端**，起 Judge 时拷进评测目录 |
-| `src/heurena_sandbox/watchdog.py` | 守整个沙箱树 |
-| `src/heurena_sandbox/validate.py` | 入口校验（S56） |
+| `src/heurena_sandbox/__main__.py` | 入口：参数 → 单实例锁 → 清扫 → 主循环 |
+| `src/heurena_sandbox/config.py` | 所有常量和默认值，一处改全处生效 |
+| `src/heurena_sandbox/paths.py` | 路径的唯一来源（目录 / cgroup / socket / 锁） |
+| `src/heurena_sandbox/validate.py` | 入口校验（S56），**纯函数** |
+| `src/heurena_sandbox/server.py` | HTTP 客户端：长轮询、交结果、退避 |
+| `src/heurena_sandbox/budget.py` | 两本账：内存 + uid 槽。**全项目唯一需要锁的地方** |
+| `src/heurena_sandbox/supervisor.py` | 主循环：轮询 → 校验 → 准入 → 开评测线程 |
+| `src/heurena_sandbox/evaluation.py` | 一次评测的全程。**最该被逐行读的模块** |
+| `src/heurena_sandbox/rpc.py` | RPC 服务端：socket、分行、UTF-8，不认识 Player |
+| `src/heurena_sandbox/rpc_client.py` | **Judge 用的客户端，也是协议常量的定义者**。自包含 |
+| `src/heurena_sandbox/watchdog.py` | 守整棵树，独立进程入口（约 40 行） |
+
+**`rpc.py` 从 `rpc_client.py` import 协议常量**，方向看着别扭但只有一份常量。
+那个文件实际是协议的定义者，客户端只是它第一个使用者。
 
 ---
 
@@ -81,10 +91,10 @@
 | 1 | 包骨架 + 配置 + 启动入口 | ⬜ |
 | 2 | 长轮询客户端（假 Server 可验收） | ⬜ |
 | 3 | 评测生命周期：目录 / cgroup / `judge/` / 起 Judge | ⬜ |
-| 4 | RPC 层：Unix socket + JSON 行 | ⬜ |
-| 5 | unisolate 接入：`spawn` / `read` / `write` / `wait` / `kill` | ⬜ |
+| 4 | RPC 层：Unix socket + JSON 行 + `read_line` | ⬜ |
+| 5 | unisolate 接入：把 RPC 的每个 op 翻成 `unisolate.spawn` / `Handle.write` / `Handle.read` / `Handle.wait` / `Handle.kill` | ⬜ |
 | 6 | 评测墙钟 + `cgroup.kill` + `wall_killed` | ⬜ |
-| 7 | 清理：`remove_tree` + 删目录 + 启动时全删 | ⬜ |
+| 7 | 清理：`remove_tree` + 删目录 + 启动时清扫 | ⬜ |
 | 8 | 预算与并发 | ⬜ |
 | 9 | 端到端：五子棋 Judge + 两个假 Player | ⬜ |
 
@@ -125,7 +135,7 @@ wsl -d Ubuntu-24.04 --user root -- python3 -m heurena_sandbox --help
 6. **`cgroup.kill` 是异步的** → 写完 `cgroup.procs` 还是满的，要等空再 `rmdir`
 7. **`read` / `write` 都没有超时** → 终止由 Player 的 `wallMs` 保证；Judge 卡死的兜底是评测墙钟
 8. **Judge 用管道会阻塞** → stdout/stderr 直接重定向到文件
-9. **`evaluationId` 和文件名进路径** → 必须校验（S56）
+9. **`key` 和文件名进路径** → 必须校验（S56、S69）
 10. **`finish` 到了就定案** → 否则「发完 finish 就崩」和「发完 finish 就睡」会分到两类
 
 ---
