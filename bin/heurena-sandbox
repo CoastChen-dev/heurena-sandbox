@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""heurena-sandbox -- run evaluation packages and report results to a server.
+
+This is a shim of about ten lines. The real entry point is
+`heurena_sandbox/__main__.py`, which is also reachable as
+`python3 -m heurena_sandbox`; having both is deliberate, because the module
+form is what the tests and the scenario tools use, and the command form is
+what an operator types.
+
+**Importing `heurena_sandbox.__main__` is not incidental.** That module sets
+`UNISOLATE_POOL_SIZE` at import time, before anything imports unisolate --
+unisolate reads it once and never again. Calling `main()` without the import
+having happened would leave the pool at its default while the sandbox thinks
+it is configured, so the import order here matters.
+"""
+
+from __future__ import annotations
+
+import sys
+
+
+def main() -> int:
+    try:
+        from heurena_sandbox.__main__ import main as entry
+    except ImportError as e:
+        print(f"heurena-sandbox: cannot import the package: {e}\n"
+              f"  hint: run sudo ./install.sh in the heurena-sandbox repository",
+              file=sys.stderr)
+        return 2
+    return entry()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

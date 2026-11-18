@@ -61,12 +61,14 @@
 ⚠️ **不要读** `../unisolate/src/` 的实现细节，除非你遇到接口问题。
 它是一个已完成、已测试（211 单测 + 38 e2e + 61 验收）的黑箱。
 
-### 代码（待创建）
+### 代码
 
 **模块边界、线程模型、依赖方向** → `docs/模块设计.md`。这里只是一张速查表。
 
 | 文件 | 职责 |
 |---|---|
+| `install.sh` | 装到 site-packages + `/usr/local/bin`。**改完 `src/` 要重跑** |
+| `bin/heurena-sandbox` | 命令入口，十几行；真正的逻辑在 `__main__.py` |
 | `src/heurena_sandbox/__main__.py` | 入口：参数 → 单实例锁 → 清扫 → 主循环 |
 | `src/heurena_sandbox/config.py` | 所有常量和默认值，一处改全处生效 |
 | `src/heurena_sandbox/paths.py` | 路径的唯一来源（目录 / cgroup / socket / 锁） |
@@ -84,6 +86,10 @@
 
 **`rpc.py` 从 `rpc_client.py` import 协议常量**，方向看着别扭但只有一份常量。
 那个文件实际是协议的定义者，客户端只是它第一个使用者。
+
+**`rpc_client.py` 还会被拷进每一次评测的目录**（`evaluation._copy_rpc_client`），
+这样 Judge 在裸临时目录里也能 `import rpc_client`。所以 `install.sh` 必须拷
+**全部** `.py`——漏掉它会装得很干净，然后在第一次 spawn 时失败。
 
 ---
 
@@ -123,16 +129,32 @@
 ### 开发命令（WSL 内，root）
 
 ```bash
-# 单元测试
+# 单元测试（跑源码树，不需要安装）
 wsl -d Ubuntu-24.04 --user root -- bash -c \
   'cd /mnt/d/Fatalis/Projects/Heurena/heurena-sandbox && python3 -m unittest discover -s tests -v'
 
-# 跑起来（需要 Server；第 2 步的假 Server 之前用不了）
-wsl -d Ubuntu-24.04 --user root -- python3 -m heurena_sandbox --help
+# 安装（改完 src/ 就要重跑）
+wsl -d Ubuntu-24.04 --user root -- bash -c \
+  'cd /mnt/d/Fatalis/Projects/Heurena/heurena-sandbox && ./install.sh'
+
+# 跑起来（任意目录）
+wsl -d Ubuntu-24.04 --user root -- heurena-sandbox --help
 ```
 
+**两种启动方式跑的是不同的代码**，这是最容易搞错的一处：
+
+| 形式 | 导入的是 | 谁在用 |
+|---|---|---|
+| `python3 -m heurena_sandbox`（带 `PYTHONPATH=src`） | 仓库里的 `src/` | 单测、`tools/` 下的脚本 |
+| `heurena-sandbox` | `site-packages` 里安装的那份 | 运维 |
+
+改完 `src/` **不重跑 `install.sh`，命令形式跑的还是旧的**。`tools/run_scenarios.sh
+--installed` 就是用来验这一条的——它跑 `/usr/local/bin/heurena-sandbox`、
+不设 `PYTHONPATH`。
+
 ⚠️ **仓库在 `/mnt` 上，代码可以直接在那里跑；但 unisolate 必须装在原生盘**
-（它已经装好了）。Sandbox 自己不受这条约束——它不 spawn chatty 进程。
+（它已经装好了）。Sandbox 自己不受这条约束——它不 spawn chatty 进程，
+`install.sh` 因此**没有** 9p 检测（与 unisolate 的安装脚本不同）。
 
 ---
 

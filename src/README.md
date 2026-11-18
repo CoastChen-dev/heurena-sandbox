@@ -1,13 +1,24 @@
 # 包布局
 
-文件清单与职责见 `../CLAUDE.md` 的「项目地图」一节。**现在这里还是空的**——
-实现按交接文档的九步走，一步一个审查单元。
+文件清单与职责见 `../CLAUDE.md` 的「项目地图」一节。实现已按交接文档的九步
+完成，18 个模块。
 
 ## 为什么是 `src/` 布局
 
 与 `unisolate/` 一致：`src/heurena_sandbox/` 而不是根目录下的
-`heurena_sandbox/`。好处是测试跑的是**安装后的包**而不是当前目录的偶然产物，
-而且 `python -m heurena_sandbox` 和 `import heurena_sandbox` 指的是同一份代码。
+`heurena_sandbox/`。好处是**不会误 import 到源码树**：仓库根目录不在
+`sys.path` 上，所以只有在显式设了 `PYTHONPATH=src` 或跑过 `install.sh` 之后，
+`import heurena_sandbox` 才有东西可导入。没有这一层的话，`cd` 到项目根目录就
+会悄悄 import 到未安装的那份代码。
+
+**注意两种启动方式导入的不是同一份代码：**
+
+| 形式 | 导入的 |
+|---|---|
+| `PYTHONPATH=src python3 -m heurena_sandbox` | 本目录 |
+| `heurena-sandbox` | `install.sh` 装到 site-packages 的那份 |
+
+改完这里要重跑 `../install.sh`，否则命令形式跑的还是旧的。
 
 ## 唯一一个会被拷来拷去的文件
 

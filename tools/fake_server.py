@@ -309,7 +309,18 @@ def make_handler(state: State):
 
 
 def run(names: list[str], *, hold_s: float = 1.0, grace_s: float = 30.0,
-        timeout_s: float = 120.0, verbose: bool = False) -> int:
+        timeout_s: float = 120.0, verbose: bool = False,
+        use_installed: bool = False) -> int:
+    """Drive the sandbox through every scenario.
+
+    `use_installed` launches `/usr/local/bin/heurena-sandbox` with no
+    PYTHONPATH instead of `python -m heurena_sandbox` against the source tree.
+    Both are worth having: the source form is what a developer iterating on a
+    module wants, and the installed form is the only one that proves the thing
+    an operator runs actually works. They import different files -- the
+    installed copy under site-packages -- so passing one says nothing about
+    the other.
+    """
     state = State(names, hold_s=hold_s, grace_s=grace_s)
     state.token = os.environ["HEURENA_TEST_TOKEN"]
 
@@ -318,16 +329,20 @@ def run(names: list[str], *, hold_s: float = 1.0, grace_s: float = 30.0,
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     env = dict(os.environ)
-    env["PYTHONPATH"] = os.path.join(SANDBOX_ROOT, "src")
     env["HEURENA_TOKEN_FILE"] = env["HEURENA_TEST_TOKEN_FILE"]
+    if use_installed:
+        env.pop("PYTHONPATH", None)
+        argv = ["/usr/local/bin/heurena-sandbox"]
+    else:
+        env["PYTHONPATH"] = os.path.join(SANDBOX_ROOT, "src")
+        argv = [sys.executable, "-m", "heurena_sandbox"]
 
     sandbox = subprocess.Popen(
-        [sys.executable, "-m", "heurena_sandbox",
-         "--server-url", f"http://127.0.0.1:{port}",
-         "--token-file", env["HEURENA_TEST_TOKEN_FILE"],
-         "--lock-file", f"/tmp/hs-fake-{os.getpid()}.lock",
-         "--tmp-root", "/tmp/heurena",
-         "--log-level", "debug" if verbose else "info"],
+        argv + ["--server-url", f"http://127.0.0.1:{port}",
+                "--token-file", env["HEURENA_TEST_TOKEN_FILE"],
+                "--lock-file", f"/tmp/hs-fake-{os.getpid()}.lock",
+                "--tmp-root", "/tmp/heurena",
+                "--log-level", "debug" if verbose else "info"],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -417,6 +432,9 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=120.0,
                         help="give up after this many seconds (default 120)")
     parser.add_argument("--verbose", action="store_true", help="sandbox at debug")
+    parser.add_argument("--installed", action="store_true",
+                        help="run /usr/local/bin/heurena-sandbox with no PYTHONPATH "
+                             "instead of the source tree; proves ./install.sh worked")
     args = parser.parse_args()
 
     if args.all:
@@ -436,7 +454,8 @@ def main() -> int:
         return 2
 
     return run(names, hold_s=args.hold, grace_s=args.grace,
-               timeout_s=args.timeout, verbose=args.verbose)
+               timeout_s=args.timeout, verbose=args.verbose,
+               use_installed=args.installed)
 
 
 if __name__ == "__main__":

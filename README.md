@@ -71,10 +71,18 @@ budget dies whole. Both are kernel-enforced, and the difference is one file.
 ## Running
 
 ```bash
-sudo python3 -m heurena_sandbox --help
-sudo python3 -m heurena_sandbox --show-token    # the token you paste into the server
-sudo python3 -m heurena_sandbox --server-url https://... 
+sudo ./install.sh                               # once, and again after editing src/
+sudo heurena-sandbox --help
+sudo heurena-sandbox --show-token               # paste into the server's whitelist
+sudo heurena-sandbox --server-url https://...
 ```
+
+`install.sh` copies the package into the interpreter's site directory and the
+command into `/usr/local/bin`. The command works from any directory; it is
+what an operator types. `python3 -m heurena_sandbox` also works, but only with
+`src/` on the path -- that is the form the tests and `tools/` use, and it
+imports a different copy of the code, so it is not a substitute for running
+the installed one before deploying.
 
 The device token is generated on first start and stored at
 `/etc/heurena/sandbox.token` (mode 0600). It is a real credential: treat a

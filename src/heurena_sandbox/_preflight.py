@@ -46,7 +46,7 @@ def _check_root() -> None:
     if os.geteuid() != 0:
         raise PreflightError(
             "must run as root",
-            hint=f"sudo python3 -m heurena_sandbox ...")
+            hint="sudo heurena-sandbox ...")
 
 
 def _check_cgroup_v2() -> None:
