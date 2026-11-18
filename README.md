@@ -13,17 +13,20 @@ cleanup.
 
 ## Status
 
-**Design complete; implementation not started.**
+**Implemented and tested.** 143 unit tests, 19 attacker-shaped cases, and a
+scenario harness that drives a real HTTP server end to end. Every claim below
+was measured against the real kernel -- evaluation cgroups with a judge and
+two players, budget overflow, teardown in one write.
 
-The design has been rehearsed against the real kernel -- evaluation cgroups
-with a judge and two players, budget overflow, teardown in one write. Those
-measurements are in [`docs/unisolate-缺陷反馈.md`](docs/unisolate-缺陷反馈.md).
+Not yet deployed: the judging hardware and the real server do not exist yet
+(see [`../docs/决议台账.md`](../docs/决议台账.md) §九).
 
 | | |
 |---|---|
 | Design | [`docs/协议设计.md`](docs/协议设计.md), [`docs/架构设计.md`](docs/架构设计.md) |
-| Handoff | [`docs/交接.md`](docs/交接.md) -- read this first |
-| Decisions | [`../docs/决议台账.md`](../docs/决议台账.md) §三 (S1-S57) |
+| What was measured | [`docs/测试报告.md`](docs/测试报告.md) — scenarios, attacks, and what is *not* covered |
+| Decisions | [`../docs/决议台账.md`](../docs/决议台账.md) §三 (S1–S80) |
+| Working rules | [`CLAUDE.md`](CLAUDE.md) |
 
 ---
 
@@ -90,20 +93,41 @@ leak as a leak.
 
 ## Tests
 
-Not written yet. The standard they will be held to is
-[`unisolate`](../unisolate/)'s: run against the real kernel, do not mock what
-the kernel is supposed to guarantee.
+Three suites, in increasing order of how much they prove.
+
+```bash
+sudo python3 -m unittest discover -s tests     # 143 tests, 15 s
+sudo bash tools/run_scenarios.sh --all         # 8 scenarios through real HTTP
+sudo python3 tools/attack_suite.py             # 19 attacker-shaped cases
+sudo python3 tools/limit_probe.py              # what pids.max actually bounds
+```
+
+The standard is [`unisolate`](../unisolate/)'s: run against the real kernel,
+do not mock what the kernel is supposed to guarantee.
+
+[`docs/测试报告.md`](docs/测试报告.md) records what each case observed and --
+more usefully -- what is still not covered.
+
+`run_scenarios.sh --installed` runs `/usr/local/bin/heurena-sandbox` instead
+of the source tree. It imports a different copy of the code, so it is the only
+check that the installed command works.
 
 ## Files
 
 | | |
 |---|---|
-| `docs/交接.md` | start here |
+| `install.sh` | copies the package into site-packages and the command into `/usr/local/bin` |
+| `bin/heurena-sandbox` | the command; a few lines over `__main__.py` |
+| `src/heurena_sandbox/` | the package — see [`CLAUDE.md`](CLAUDE.md) for the module map |
+| `tests/` | unit and end-to-end tests |
+| `tools/` | the scenario harness, the attack suite, the limit probe |
 | `docs/协议设计.md` | the protocol, and why it points this way |
 | `docs/架构设计.md` | components, lifecycle, limits, failure classes |
 | `docs/模块设计.md` | code layout: modules, threads, dependency direction |
 | `docs/Judge怎么写.md` | writing a judge: structure, lifecycle, the four ways it can end |
+| `docs/测试报告.md` | measured results, the two bugs testing found, and the gaps |
 | `docs/unisolate-缺陷反馈.md` | two measured defects in unisolate, and what they shaped |
+| `docs/交接.md` | how this was built, step by step — historical, not a to-do |
 | `CLAUDE.md` | the rules for working in this repo |
 
 ## Not doing

@@ -169,7 +169,9 @@ wsl -d Ubuntu-24.04 --user root -- heurena-sandbox --help
 5. **`UNISOLATE_POOL_SIZE` 在 import 后改** → 无效
 6. **`cgroup.kill` 是异步的** → 写完 `cgroup.procs` 还是满的，要等空再 `rmdir`
 7. **`read` / `write` 都没有超时** → 终止由 Player 的 `wallMs` 保证；Judge 卡死的兜底是评测墙钟
-8. **Judge 用管道会阻塞** → stdout/stderr 直接重定向到文件
+8. **Judge 的 stdout/stderr 走管道 + 环形缓冲** → 只留最新 256 KB。**不能**
+   直接重定向到文件：一个 `while True: print()` 的 Judge 30 秒能写十几 GB，
+   而目录要到评测结束才删
 9. **`key` 和文件名进路径** → 必须校验（S56、S69）
 10. **`finish` 到了就定案** → 否则「发完 finish 就崩」和「发完 finish 就睡」会分到两类
 
