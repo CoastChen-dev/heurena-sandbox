@@ -118,6 +118,7 @@
 | `run_scenarios.sh` + `fake_server.py` | 真 HTTP 端点 + 八个场景 | 八个都符合预期 |
 | `attack_suite.py` | 19 个攻击者形状的用例（Player 越权 / Judge 失误） | 19/19 |
 | `limit_probe.py` | 横扫 `procLimit` 五个值，验证 `pids.max` 数线程/进程 | 10/10 行三个读数一致 |
+| `stress_probe.py` | 并发重叠 / 准入拒绝 / 409 不重试 / 48 次无泄漏 | 4/4 |
 
 ### 协作纪律
 
