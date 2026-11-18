@@ -18,14 +18,15 @@ scenario harness that drives a real HTTP server end to end. Every claim below
 was measured against the real kernel -- evaluation cgroups with a judge and
 two players, budget overflow, teardown in one write.
 
-Not yet deployed: the judging hardware and the real server do not exist yet
-(see [`../docs/决议台账.md`](../docs/决议台账.md) §九).
+Not yet deployed: the judging hardware and the real server do not exist yet.
+The server is being built in a separate repository (`Heurena`), which holds the
+platform-side decisions; this repo holds the execution-layer ones.
 
 | | |
 |---|---|
 | Design | [`docs/协议设计.md`](docs/协议设计.md), [`docs/架构设计.md`](docs/架构设计.md) |
 | What was measured | [`docs/测试报告.md`](docs/测试报告.md) — scenarios, attacks, and what is *not* covered |
-| Decisions | [`../docs/决议台账.md`](../docs/决议台账.md) §三 (S1–S80) |
+| Decisions | [`../docs/决议台账.md`](../docs/决议台账.md) §一 (S1–S81) |
 | Working rules | [`CLAUDE.md`](CLAUDE.md) |
 
 ---

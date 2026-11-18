@@ -9,7 +9,7 @@
 
 ```bash
 wsl -d Ubuntu-24.04 --user root -- bash -c \
-  'cd /mnt/d/Fatalis/Projects/Heurena/heurena-sandbox && python3 -m unittest discover -s tests -v'
+  'cd /mnt/d/Fatalis/Projects/heurena-execution/heurena-sandbox && python3 -m unittest discover -s tests -v'
 ```
 
 要覆盖的场景清单在 `../docs/交接.md` §七。

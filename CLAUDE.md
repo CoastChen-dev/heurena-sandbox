@@ -46,10 +46,10 @@
 | `docs/架构设计.md` | 概念层：组件、生命周期、限额、失败分类 |
 | `docs/模块设计.md` | **代码层：模块切分、线程模型、依赖方向** |
 | `docs/Judge怎么写.md` | 给写题目 Judge 的人：程序结构、生命周期、四种结束、六条坑 |
-| `docs/交接.md` | 给下一个 agent 的入口与执行步骤 |
+| `docs/交接.md` | 历史记录：这个项目是怎么一步步建起来的，不是待办 |
 | `docs/测试报告.md` | **跑出来的结果**：假 Server 八场景 + 攻击套件十九用例，含发现的两个 bug 与实测证据 |
 | `docs/unisolate-缺陷反馈.md` | unisolate 两个实测缺陷（已修）。**为什么这些形状是这样**，不是待办 |
-| `../docs/决议台账.md` §三 | S1–S75。跨项目的决策，标注了哪些是「外部契约」 |
+| `../docs/决议台账.md` §一 | S1–S81。执行层的决策，标注了哪些是「外部契约」 |
 
 依赖的外部文档：
 
@@ -132,11 +132,11 @@
 ```bash
 # 单元测试（跑源码树，不需要安装）
 wsl -d Ubuntu-24.04 --user root -- bash -c \
-  'cd /mnt/d/Fatalis/Projects/Heurena/heurena-sandbox && python3 -m unittest discover -s tests -v'
+  'cd /mnt/d/Fatalis/Projects/heurena-execution/heurena-sandbox && python3 -m unittest discover -s tests -v'
 
 # 安装（改完 src/ 就要重跑）
 wsl -d Ubuntu-24.04 --user root -- bash -c \
-  'cd /mnt/d/Fatalis/Projects/Heurena/heurena-sandbox && ./install.sh'
+  'cd /mnt/d/Fatalis/Projects/heurena-execution/heurena-sandbox && ./install.sh'
 
 # 跑起来（任意目录）
 wsl -d Ubuntu-24.04 --user root -- heurena-sandbox --help
