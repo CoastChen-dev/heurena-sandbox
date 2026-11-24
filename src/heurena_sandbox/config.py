@@ -70,13 +70,19 @@ RESERVE_MB = _env_int("HEURENA_RESERVE_MB", 1536)
 
 # --- time (协议设计.md §十一) ------------------------------------------------
 
-#: ③ Server holds a long poll this long. Server-side behaviour; we only use it
-#: to reason about our own read timeout.
+#: ③ Server holds a long poll this long. It is the Server's
+#: `long_poll_hold_seconds`; the number is duplicated because the two
+#: repositories cannot read each other, and the read timeout below is derived
+#: from it so the pair cannot drift apart in here.
 POLL_HOLD_S = 30
 
 #: ④ Our read timeout must exceed ③, or a normal 204 gets cut off by us and
-#: looks like a network failure. 35 > 30.
-POLL_READ_TIMEOUT_S = 35
+#: looks like a network failure. Derived rather than written twice, because
+#: the failure it prevents is silent: a poll shorter than the hold never sees
+#: the 204 that ends it, and the retry loop has no other way out. That is how
+#: a sandbox stayed in backoff for eleven minutes after a server restart on
+#: 2026-11-23, and only a manual restart brought it back. 35 > 30.
+POLL_READ_TIMEOUT_S = POLL_HOLD_S + 5
 
 #: ④ Connecting must fail fast. On some hosts a connect to a port with
 #: nothing listening stalls until the timeout rather than being refused --
@@ -84,11 +90,6 @@ POLL_READ_TIMEOUT_S = 35
 #: shutdown would wait it out, and there is no socket to select on until the
 #: connect returns.
 CONNECT_TIMEOUT_S = 3.0
-
-#: ④ During a retry the poll must not hold for the full window, or a stop
-#: signal would wait out the whole backoff before the loop noticed. Short
-#: enough to be responsive, long enough not to hammer a server that is up.
-RETRY_POLL_TIMEOUT_S = 3.0
 
 #: ⑤ Backoff for /result and for long-poll failures: 1/2/4/8/16, five tries.
 RETRY_DELAYS_S = (1, 2, 4, 8, 16)

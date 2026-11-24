@@ -350,17 +350,20 @@ class Supervisor:
         restart lasting longer than half a minute should not require someone
         to log in and start the judging machine again.
 
-        Retries use a short poll timeout, not the normal one. The normal hold
-        is 35 seconds, so a shutdown arriving while a retry is in flight would
-        wait that long before the loop noticed the stop flag -- and Ctrl-C
-        taking half a minute is not acceptable.
+        **The retries poll with the normal window, not a shorter one.** A poll
+        shorter than the server's hold can never see the 204 that ends the
+        retry, so the loop would have no way back to normal operation; that is
+        a real outage, not a theory. Responsiveness to a stop signal comes from
+        `should_stop` instead: the wait is done in 0.2 s slices, so Ctrl-C is
+        noticed within one slice no matter how long the window is.
         """
         for delay in config.RETRY_DELAYS_S:
             self._log.warning("poll failed; retrying in %ds", delay)
             self._sleep(delay)
             if self._stop.is_set():
                 return
-            result = self._server.poll(config.RETRY_POLL_TIMEOUT_S)
+            result = self._server.poll(config.POLL_READ_TIMEOUT_S,
+                                       should_stop=self._stop.is_set)
             if self._stop.is_set():
                 return
             if result.work is not None:
@@ -379,7 +382,8 @@ class Supervisor:
             self._sleep(config.SLOW_RETRY_S)
             if self._stop.is_set():
                 return
-            result = self._server.poll(config.RETRY_POLL_TIMEOUT_S)
+            result = self._server.poll(config.POLL_READ_TIMEOUT_S,
+                                       should_stop=self._stop.is_set)
             if self._stop.is_set():
                 return
             if result.work is not None:

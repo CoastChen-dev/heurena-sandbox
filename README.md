@@ -13,7 +13,7 @@ cleanup.
 
 ## Status
 
-**Implemented and tested.** 143 unit tests, 19 attacker-shaped cases, and a
+**Implemented and tested.** 149 unit tests, 19 attacker-shaped cases, and a
 scenario harness that drives a real HTTP server end to end. Every claim below
 was measured against the real kernel -- evaluation cgroups with a judge and
 two players, budget overflow, teardown in one write.
@@ -97,11 +97,20 @@ leak as a leak.
 Three suites, in increasing order of how much they prove.
 
 ```bash
-sudo python3 -m unittest discover -s tests     # 143 tests, 15 s
+sudo python3 -m unittest discover -s tests     # 149 tests, 17 s
 sudo bash tools/run_scenarios.sh --all         # 8 scenarios through real HTTP
+sudo python3 tests/e2e/run_e2e.py              # 7 cases on the real gomoku pack
 sudo python3 tools/attack_suite.py             # 19 attacker-shaped cases
 sudo python3 tools/limit_probe.py              # what pids.max actually bounds
 ```
+
+`tests/e2e/` runs the platform's real problem pack (judge, renju rules,
+players, cgroups) and asserts the **verdict the judge produced**, not just
+that a result arrived. One of its cases reproduces the 2026-11-23 outage: the
+server is down, the sandbox backs off, and the game becomes claimable 4 s into
+a hold — between the old 3 s retry window and the 5 s hold. On the pre-fix
+code that case times out with no result; with the fix it finishes in about
+20 s.
 
 The standard is [`unisolate`](../unisolate/)'s: run against the real kernel,
 do not mock what the kernel is supposed to guarantee.
