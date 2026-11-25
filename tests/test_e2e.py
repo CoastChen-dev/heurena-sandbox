@@ -194,6 +194,43 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(report["key"], "e2e-1")
         self.assertEqual(report["evaluationId"], "eval-e2e-1")
 
+    def test_a_finished_game_reports_real_usage_for_both_players(self):
+        """`kill()` must let isolate write its meta, or the facts are zero.
+
+        **This is the regression the acceptance run found** (2026-11-25): the
+        judge kills both players once the game is decided, and `kill()` used to
+        SIGKILL the wrapper. isolate never reached its exit path, so no meta
+        file was written, so `from_meta({})` reported `internal_error` with
+        `cpuMs: 0.0` and `memPeakKb: 0`.
+
+        **Where the numbers travel:** judge -> `handle.wait()` -> the outcome's
+        `players.<side>` block -> the Server -> the game page. There is no
+        separate `usage` channel; `契约 §1.4` describes one, but nothing
+        implements it. So this asserts on the outcome the judge built, which is
+        the data a player actually sees.
+
+        The verdict stayed correct while the numbers were wrong, which is
+        exactly why it went unnoticed.
+        """
+        report = self._run(self._task())
+        self.assertTrue(report["ok"], report)
+
+        played = report["outcome"].get("players") or {}
+        self.assertEqual(set(played), {"a", "b"}, report)
+        for side, observed in played.items():
+            self.assertNotIn("error", observed, f"{side}: wait() raised: {observed}")
+            self.assertGreater(
+                observed["cpuMs"], 0.0,
+                f"{side}: a game was played but the CPU time is zero -- the "
+                f"meta file was never written (status={observed['status']!r})")
+            self.assertGreater(
+                observed["memPeakKb"], 0,
+                f"{side}: a process ran but the peak memory is zero")
+            self.assertNotEqual(
+                observed["status"], "internal_error",
+                f"{side}: the driver killed the wrapper before isolate could "
+                f"report: {observed}")
+
     def test_a_cpp_player_compiles_and_plays(self):
         """A compiled language goes through compile -> `--init` -> run."""
         players = {

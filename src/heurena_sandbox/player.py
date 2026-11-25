@@ -40,6 +40,15 @@ import threading
 
 from . import config, facts, isolate_runner
 
+#: How long `kill()` waits for isolate to handle SIGTERM and write its meta.
+#:
+#: isolate's SIGTERM path is: kill the child tree, chown the box, write meta,
+#: exit. It is a small C program with nothing to flush, so this is far longer
+#: than the path needs. The cost of being too short is a wrong fact (zero CPU,
+#: zero memory); the cost of being too long is a wedged evaluation. 2 s is
+#: long enough for the first and short enough for the second.
+_KILL_GRACE_S = 2.0
+
 
 class PlayerRun:
     """A player's `--run`, with the pipes and the post-mortem.
@@ -181,12 +190,26 @@ class PlayerRun:
     def kill(self) -> None:
         """End the run now, and say so in the facts.
 
-        SIGKILL to the wrapper's process group. isolate does not forward
-        signals to the child tree, so this leaves the player running for a
-        moment -- `cleanup_box` in teardown kills it, which is the documented
-        recovery (`调研` §二). What the caller gets from `wait` afterwards is
-        `status: killed`, not `signaled`: ending a game is not the player
-        dying.
+        **SIGTERM first, SIGKILL only as a fallback.** This ordering is not a
+        nicety -- it is what makes the facts real.
+
+        isolate handles SIGTERM (`isolate.c:412-431`): it kills the child tree,
+        chowns the box back, and **writes the meta file**, then exits with
+        `status:SG message:Interrupted`. That meta is the only place the CPU
+        time and peak memory come from. SIGKILL it instead -- which is what
+        this method used to do -- and no meta is written, so `from_meta({})`
+        reports `internal_error` with `cpuMs: 0.0`.
+
+        That failure was silent and it hit **every game that ended normally**:
+        the judge calls `kill()` on both players after the last move, so both
+        sides reported zero CPU and zero memory. The verdict stayed correct,
+        which is exactly why nobody noticed (measured 2026-11-25 by the
+        acceptance run: `cpuMs=0.0 status=internal_error` where the old
+        implementation reported `cpuMs=2.13 memPeakKb=1280`).
+
+        The wait is bounded: if the wrapper has not exited after
+        `_KILL_GRACE_S`, SIGKILL it and accept that the facts will be empty --
+        a wedged isolate must not hold the evaluation open.
 
         Safe to call twice and safe after `wait`.
         """
@@ -194,6 +217,18 @@ class PlayerRun:
             if self._facts is not None:
                 return
             self._killed = True
+        try:
+            os.killpg(os.getpgid(self._proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        # Give isolate its exit path. It is a small C program with nothing to
+        # flush, so this is far longer than it needs; the cost of being wrong
+        # is a wedged evaluation, so err on the generous side.
+        try:
+            self._proc.wait(timeout=_KILL_GRACE_S)
+            return
+        except subprocess.TimeoutExpired:
+            pass
         try:
             os.killpg(os.getpgid(self._proc.pid), signal.SIGKILL)
         except (ProcessLookupError, PermissionError):

@@ -49,6 +49,17 @@ def main() -> int:
         board = Board()
         result = _play(box, board, handles, "a")
 
+        # **Kill first, then ask.** A game ends with both players still
+        # blocked on stdin, so they have to be ended before `wait()` can
+        # return. The order matters more than it looks: `kill()` sends
+        # SIGTERM so isolate reaches its exit path and writes its meta, and
+        # `wait()` reads that meta. Kill with SIGKILL instead and every
+        # number below is zero (measured -- that was a real regression).
+        for handle in handles.values():
+            handle.kill()
+        result["players"] = {side: _facts(handle)
+                             for side, handle in handles.items()}
+
     except Violation as v:
         # One exception for every way a player misbehaves: a line that never
         # ends, bytes that are not text, a stream that stops mid-line, or a
@@ -104,6 +115,29 @@ def _play(box, board, players, turn):
 
 def _other(colour: str) -> str:
     return "b" if colour == "a" else "a"
+
+
+def _facts(handle) -> dict:
+    """What the sandbox observed about one player, as the outcome carries it.
+
+    The same shape a real judge builds (`problems/gomoku/judge.py`,
+    `_player_facts`), and for the same reason: it is what the Server stores
+    and what a player sees on their own game page. A judge that skips this
+    still produces a correct verdict -- it just tells nobody what happened.
+    """
+    try:
+        observed = handle.wait()
+    except Exception as exc:                     # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    return {
+        "status": observed.get("status"),
+        "exitCode": observed.get("exitCode"),
+        "signal": observed.get("signal"),
+        "cpuMs": observed.get("cpuMs"),
+        "wallMs": observed.get("wallMs"),
+        "memPeakKb": observed.get("memPeakKb"),
+        "reason": observed.get("reason"),
+    }
 
 
 class Board:
