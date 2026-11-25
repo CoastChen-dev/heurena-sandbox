@@ -203,12 +203,18 @@ class Evaluation:
         the package is not on its path, and should not be. Copying the single
         self-contained file is what makes the judge's world exactly its
         evaluation directory.
+
+        `languages.py` is copied for the same reason and by the same rule: a
+        judge that wants to run a C++ submission asks this module for the
+        compile command instead of writing one itself. One copy, shipped by
+        the sandbox, so every pack gets the same numbers.
         """
         assert self._dir is not None
-        source = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                              "rpc_client.py")
-        shutil.copyfile(source, os.path.join(self._dir, "rpc_client.py"))
-        os.chmod(os.path.join(self._dir, "rpc_client.py"), 0o644)
+        package = os.path.dirname(os.path.abspath(__file__))
+        for module in ("rpc_client.py", "languages.py"):
+            source = os.path.join(package, module)
+            shutil.copyfile(source, os.path.join(self._dir, module))
+            os.chmod(os.path.join(self._dir, module), 0o644)
 
     # --- the judge --------------------------------------------------------
 
