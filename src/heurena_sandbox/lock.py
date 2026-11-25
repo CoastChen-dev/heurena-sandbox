@@ -51,7 +51,11 @@ class Lock:
         except OSError as e:
             raise OSError(
                 f"cannot open lock file {self._path}: {e}. "
-                f"The sandbox needs root and a writable /run.") from e
+                f"The sandbox does not need root any more -- it needs a "
+                f"directory it can write. /run is root-owned by default, so "
+                f"either point --lock-file (or HEURENA_LOCK_FILE) somewhere "
+                f"writable, or give this user ownership of a /run subdirectory."
+            ) from e
 
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
