@@ -101,42 +101,45 @@ class TestSpawn(_Harness):
         self.ev.replies[rpc_client.OP_SPAWN] = {"player": "black"}
         box = self.client()
 
-        player = box.spawn(name="black",
-                           files={"main.py": "print('x')"},
-                           command=["python3", "-u", "-I", "main.py"],
-                           limits={"wallMs": 1000, "cpuMs": 500,
-                                   "memMb": 64, "procLimit": 4})
+        player = box.spawn("black")
         self.assertEqual(player.name, "black")
         self.assertEqual(self.ev.calls[-1]["name"], "black")
+        # Nothing else travels: the driver already has the payload.
+        self.assertEqual(set(self.ev.calls[-1]), {"id", "op", "name"})
         box.close()
 
-    def test_all_four_limits_are_required(self):
-        """S78. 'Unlimited' is not a state this system supports."""
+    def test_spawn_takes_only_a_name(self):
+        """契约 §2: the source, command and limits are the driver's.
+
+        A judge cannot express them, so it cannot get them wrong.
+        """
+        import inspect
+        params = inspect.signature(rpc_client.Sandbox.spawn).parameters
+        self.assertEqual(list(params), ["self", "name"])
+
+    def test_a_compile_failure_is_its_own_exception(self):
+        """§2.2: a build failure is an exception, not an exit code."""
+        self.ev.errors[rpc_client.OP_SPAWN] = {
+            "error": {"kind": rpc_client.ERR_COMPILE_FAILED,
+                      "message": "main.cpp:1:1: error: nope",
+                      "reason": "compilation failed"}}
         box = self.client()
-        for missing in rpc_client.REQUIRED_LIMITS:
-            limits = {"wallMs": 1, "cpuMs": 1, "memMb": 1, "procLimit": 1}
-            del limits[missing]
-            with self.subTest(missing=missing):
-                with self.assertRaises(rpc_client.SandboxError) as cm:
-                    box.spawn(name="x", files={"m.py": ""},
-                              command=["python3"], limits=limits)
-                self.assertEqual(cm.exception.kind, rpc_client.ERR_BAD_REQUEST)
-                self.assertIn(missing, str(cm.exception))
-        # None of the rejected calls reached the wire.
-        self.assertNotIn(rpc_client.OP_SPAWN, self.ops())
+        with self.assertRaises(rpc_client.CompileFailed) as cm:
+            box.spawn("a")
+        self.assertEqual(cm.exception.side, "a")
+        self.assertIn("error: nope", cm.exception.stderr)
         box.close()
 
     def test_a_spawn_refusal_keeps_its_reason(self):
         self.ev.errors[rpc_client.OP_SPAWN] = {
             "error": {"kind": rpc_client.ERR_SPAWN_FAILED,
-                      "message": "pool exhausted",
-                      "reason": rpc_client.REASON_NO_FREE_UID}}
+                      "message": "no free box id",
+                      "reason": rpc_client.REASON_NO_BOX}}
         box = self.client()
         with self.assertRaises(rpc_client.SandboxError) as cm:
-            box.spawn(name="x", files={"m.py": ""}, command=["python3"],
-                      limits={"wallMs": 1, "cpuMs": 1, "memMb": 1, "procLimit": 1})
+            box.spawn("x")
         self.assertEqual(cm.exception.kind, rpc_client.ERR_SPAWN_FAILED)
-        self.assertEqual(cm.exception.reason, rpc_client.REASON_NO_FREE_UID)
+        self.assertEqual(cm.exception.reason, rpc_client.REASON_NO_BOX)
         box.close()
 
 
@@ -208,9 +211,7 @@ class TestReadLine(_Harness):
 
     def _spawn(self, box):
         self.ev.replies[rpc_client.OP_SPAWN] = {"player": "black"}
-        return box.spawn(name="black", files={"m.py": ""},
-                         command=["python3"],
-                         limits={"wallMs": 1, "cpuMs": 1, "memMb": 1, "procLimit": 1})
+        return box.spawn("black")
 
 
 class TestWriteWaitKill(_Harness):
@@ -254,9 +255,7 @@ class TestWriteWaitKill(_Harness):
 
     def _spawn(self, box):
         self.ev.replies[rpc_client.OP_SPAWN] = {"player": "black"}
-        return box.spawn(name="black", files={"m.py": ""},
-                         command=["python3"],
-                         limits={"wallMs": 1, "cpuMs": 1, "memMb": 1, "procLimit": 1})
+        return box.spawn("black")
 
 
 class TestFinish(_Harness):

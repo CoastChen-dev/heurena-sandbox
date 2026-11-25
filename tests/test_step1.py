@@ -1,8 +1,8 @@
-"""Argument parsing, the token, the lock, and startup cleanup.
+"""Argument parsing, the token, the lock, and the paths.
 
-None of this needs root or a kernel, so all of it runs as an ordinary user --
-which is the point of splitting the modules this way. The two things that do
-need root (cgroup, unisolate) are tested in test_preflight.py.
+None of this needs isolate or a kernel, so all of it runs as an ordinary user
+-- which is the point of splitting the modules this way. What does need
+isolate is tested in test_isolate_runner.py.
 """
 
 from __future__ import annotations
@@ -24,26 +24,25 @@ class TestPaths(unittest.TestCase):
     def test_uses_key_not_evaluation_id(self):
         # S69. If this ever regresses, a re-dispatch of the same game would
         # collide with the run still in flight.
-        self.assertEqual(paths.eval_dir("k-9d2c"), f"{config.TMP_ROOT}/k-9d2c")
+        self.assertEqual(paths.eval_dir("/tmp/heurena", "k-9d2c"),
+                         "/tmp/heurena/k-9d2c")
 
-    def test_judge_lives_below_the_eval_cgroup(self):
-        ev = paths.eval_cgroup("/sys/fs/cgroup/unisolate/tok", "k1")
-        judge = paths.judge_cgroup(ev)
-        self.assertEqual(judge, "/sys/fs/cgroup/unisolate/tok/k1/judge")
-        self.assertEqual(
-            paths.judge_procs_file(ev),
-            "/sys/fs/cgroup/unisolate/tok/k1/judge/cgroup.procs")
+    def test_the_three_directories_sit_under_the_evaluation(self):
+        ev = "/tmp/heurena/k1"
+        self.assertEqual(paths.judge_dir(ev), "/tmp/heurena/k1/judge")
+        self.assertEqual(paths.player_dir(ev, "a"), "/tmp/heurena/k1/a")
+        self.assertEqual(paths.player_dir(ev, "b"), "/tmp/heurena/k1/b")
 
-    def test_sandbox_root_is_under_unisolate_root(self):
-        root = paths.sandbox_root("abc123")
-        self.assertTrue(root.startswith(config.UNISOLATE_CGROUP_ROOT + "/"))
-        self.assertEqual(root, f"{config.UNISOLATE_CGROUP_ROOT}/abc123")
+    def test_the_socket_lives_in_the_judge_directory(self):
+        # The judge's box mounts EV/judge at /box, so the socket has to be
+        # inside it or the judge cannot reach it.
+        self.assertEqual(paths.socket_path("/tmp/heurena/k1/judge"),
+                         "/tmp/heurena/k1/judge/rpc.sock")
 
     def test_no_path_contains_the_game_id(self):
         # Same rule, stated the way it went wrong in the docs: a path built
         # from evaluationId would collide on re-dispatch.
-        ev = paths.eval_cgroup("/sys/fs/cgroup/unisolate/tok", "dispatch-key")
-        self.assertIn("dispatch-key", ev)
+        self.assertIn("dispatch-key", paths.eval_dir("/tmp", "dispatch-key"))
 
 
 class TestToken(unittest.TestCase):
@@ -194,7 +193,7 @@ class TestEntryPoint(unittest.TestCase):
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
             entry.main(["--version"])
         self.assertEqual(cm.exception.code, 0)
-        self.assertIn("0.1.0", out.getvalue())
+        self.assertIn("0.2.0", out.getvalue())
 
     def test_show_token_prints_and_persists(self):
         import contextlib
@@ -223,13 +222,6 @@ class TestEntryPoint(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("--server-url", err.getvalue())
 
-    def test_pool_size_is_set_before_unisolate_is_imported(self):
-        """UNISOLATE_POOL_SIZE must be in the environment by the time
-        unisolate.config reads it, which happens at import. This asserts the
-        entry point did its job."""
-        self.assertEqual(
-            os.environ.get("UNISOLATE_POOL_SIZE"), str(config.POOL_SIZE))
-
     def test_print_paths(self):
         import contextlib
         import io
@@ -238,7 +230,7 @@ class TestEntryPoint(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             rc = entry.main(["--print-paths", "--token-file", self.token_file])
         self.assertEqual(rc, 0)
-        self.assertIn("cgroup root", out.getvalue())
+        self.assertIn("box ids", out.getvalue())
 
 
 # --- helpers ---------------------------------------------------------------

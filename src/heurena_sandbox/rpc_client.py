@@ -46,17 +46,9 @@ ALL_OPS = (OP_SPAWN, OP_WRITE, OP_READ_LINE, OP_WAIT, OP_KILL, OP_FINISH)
 #: Error kinds the sandbox can report. Closed set: the judge branches on these.
 ERR_BAD_REQUEST = "bad_request"
 ERR_SPAWN_FAILED = "spawn_failed"
+ERR_COMPILE_FAILED = "compile_failed"
 ERR_CHILD_GONE = "child_gone"
 ERR_PROTOCOL_ERROR = "protocol_error"
-
-#: Reasons a spawn can fail, beyond the four kinds. `too_many_players` is ours;
-#: the rest come from unisolate's SpawnError.reason and are passed through so
-#: the judge can tell "wait and retry" from "this will never work".
-REASON_NO_FREE_UID = "no_free_uid"
-REASON_SETUP_FAILED = "setup_failed"
-REASON_CGROUP_EXISTS = "cgroup_exists"
-REASON_CGROUP_IO = "cgroup_io"
-REASON_TOO_MANY_PLAYERS = "too_many_players"
 
 #: `Violation.kind` values. These describe what the *player* did, and the judge
 #: decides what that is worth; the sandbox has no opinion (S2).
@@ -65,9 +57,34 @@ VIOLATION_BAD_UTF8 = "bad_utf8"
 VIOLATION_TRUNCATED_LINE = "truncated_line"
 VIOLATION_CHILD_GONE = "child_gone"
 
-#: Every limit is required -- no field means "unlimited" (S78). unisolate makes
-#: cpuMs and procLimit optional; the sandbox does not pass that choice through.
-REQUIRED_LIMITS = ("wallMs", "cpuMs", "memMb", "procLimit")
+#: Reasons a spawn can fail, beyond the four kinds. `too_many_players` is ours;
+#: `legacy_spawn` means the judge passed `files`/`command`/`limits`, which the
+#: new interface does not take (契约 §2.3).
+REASON_TOO_MANY_PLAYERS = "too_many_players"
+REASON_LEGACY_SPAWN = "legacy_spawn"
+REASON_SETUP_FAILED = "setup_failed"
+REASON_NO_BOX = "no_box"
+
+
+class CompileFailed(Exception):
+    """The submission does not build. A rule violation, not a loss.
+
+    Raised by `Sandbox.spawn`. `side` is the player it belongs to; `stderr` is
+    the compiler's message, with the sandbox's own paths taken out so it can
+    be shown to a person.
+
+    **Catching it is optional.** A pack that lets it escape still gets a
+    correct result: the driver writes `{side}_violation` /
+    `compile_failed` into the outcome before the verdict is taken. Catching it
+    buys the pack its own wording.
+    """
+
+    def __init__(self, side: str, stderr: str = "", reason: str = ""):
+        self.side = side
+        self.stderr = stderr
+        self.reason = reason
+        detail = reason or "compilation failed"
+        super().__init__(f"{side}: {detail}" + (f"\n{stderr}" if stderr else ""))
 
 
 # --- errors the judge sees -------------------------------------------------
@@ -132,34 +149,24 @@ class Sandbox:
 
     # --- operations -------------------------------------------------------
 
-    def spawn(self, *,
-              name: str,
-              files: dict[str, str],
-              command: list[str],
-              limits: dict) -> "Player":
+    def spawn(self, name: str) -> "Player":
         """Start a player and return a handle to it.
 
-        All four limits are required. `memMb` and `wallMs` are unisolate's own
-        requirements; `cpuMs` and `procLimit` are required by the sandbox on
-        top of that, because "unlimited" is not a state this system supports
-        (S78) -- a player without a process limit can occupy the host's PID
-        table, since unisolate does not create a PID namespace.
-        """
-        missing = [k for k in REQUIRED_LIMITS if k not in limits]
-        if missing:
-            raise SandboxError(
-                ERR_BAD_REQUEST,
-                f"limits missing {', '.join(missing)}; all of "
-                f"{', '.join(REQUIRED_LIMITS)} are required -- there is no "
-                f"unlimited")
+        `name` is the server's side name (`"a"` or `"b"`). Everything else --
+        the source, the language, the command, the limits, the resources and
+        the model -- comes from the `/work` payload, which the driver already
+        has. That is the interface change (契约 §2): a pack cannot get any of
+        those wrong because it cannot express them.
 
-        reply = self._call({
-            "op": OP_SPAWN,
-            "name": name,
-            "files": files,
-            "command": command,
-            "limits": {k: limits[k] for k in REQUIRED_LIMITS},
-        })
+        Raises `CompileFailed` if the submission does not build, and
+        `SandboxError` for anything about the channel or the machine.
+        """
+        try:
+            reply = self._call({"op": OP_SPAWN, "name": name})
+        except SandboxError as e:
+            if e.kind == ERR_COMPILE_FAILED:
+                raise CompileFailed(name, e.message or "", e.reason) from e
+            raise
 
         player = Player(self, name)
         self._players[name] = player
@@ -336,13 +343,13 @@ def _violation_kind(err: SandboxError) -> str:
 
 
 __all__ = [
-    "Sandbox", "Player", "Violation", "SandboxError",
+    "Sandbox", "Player", "Violation", "SandboxError", "CompileFailed",
     "ENV_SOCKET", "OP_SPAWN", "OP_WRITE", "OP_READ_LINE", "OP_WAIT",
     "OP_KILL", "OP_FINISH", "ALL_OPS",
-    "ERR_BAD_REQUEST", "ERR_SPAWN_FAILED", "ERR_CHILD_GONE", "ERR_PROTOCOL_ERROR",
-    "REASON_NO_FREE_UID", "REASON_SETUP_FAILED", "REASON_CGROUP_EXISTS",
-    "REASON_CGROUP_IO", "REASON_TOO_MANY_PLAYERS",
+    "ERR_BAD_REQUEST", "ERR_SPAWN_FAILED", "ERR_COMPILE_FAILED",
+    "ERR_CHILD_GONE", "ERR_PROTOCOL_ERROR",
+    "REASON_TOO_MANY_PLAYERS", "REASON_LEGACY_SPAWN", "REASON_SETUP_FAILED",
+    "REASON_NO_BOX",
     "VIOLATION_LINE_TOO_LONG", "VIOLATION_BAD_UTF8",
     "VIOLATION_TRUNCATED_LINE", "VIOLATION_CHILD_GONE",
-    "REQUIRED_LIMITS",
 ]

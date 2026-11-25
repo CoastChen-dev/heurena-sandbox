@@ -1,11 +1,11 @@
 """Every path the sandbox builds, from one place.
 
-`<key>` appears in four places -- evaluation directory, cgroup, socket, log
-paths -- and a typo in any one of them is a bug that only shows up at runtime.
-There is also exactly one decision hiding here that is easy to get wrong:
-**the path uses `key`, not `evaluationId`** (S69). Using the game id would
-make a re-dispatch of the same game collide with the run still in flight,
-while a re-dispatch is supposed to be simply a second, independent dispatch.
+`<key>` appears in three places -- evaluation directory, socket, log paths --
+and a typo in any one of them is a bug that only shows up at runtime. There is
+also exactly one decision hiding here that is easy to get wrong: **the path
+uses `key`, not `evaluationId`** (S69). Using the game id would make a
+re-dispatch of the same game collide with the run still in flight, while a
+re-dispatch is supposed to be simply a second, independent dispatch.
 
 Nothing here touches the filesystem. These are strings until someone makes
 them real.
@@ -18,83 +18,45 @@ import os
 from . import config
 
 
-def sandbox_root(token: str) -> str:
-    """Our own cgroup tree. The watchdog guards this, and nothing else.
-
-    One level below unisolate's root so that unisolate's own sweeping, which
-    only touches `host-*` and `child-*`, never looks at our level at all.
-    """
-    return os.path.join(config.UNISOLATE_CGROUP_ROOT, token)
-
-
-def eval_dir(key: str) -> str:
+def eval_dir(tmp_root: str, key: str) -> str:
     """Where one dispatch's files, socket and logs live."""
-    return os.path.join(config.TMP_ROOT, key)
+    return os.path.join(tmp_root, key)
 
 
-def eval_cgroup(sandbox_root_path: str, key: str) -> str:
-    """The evaluation's cgroup. Holds the budget and the judge leaf."""
-    return os.path.join(sandbox_root_path, key)
+def judge_dir(eval_dir_path: str) -> str:
+    """The judge's files -- and the only directory its box can see."""
+    return os.path.join(eval_dir_path, "judge")
 
 
-def judge_cgroup(eval_cgroup_path: str) -> str:
-    """The leaf the judge's pid is written into.
+def player_dir(eval_dir_path: str, side: str) -> str:
+    """One player's directory. The only thing that player's box can see."""
+    return os.path.join(eval_dir_path, side)
 
-    A cgroup with a non-empty subtree_control refuses processes with EBUSY,
-    and the evaluation cgroup must enable controllers so its children get
-    memory.max. So the judge cannot live in the evaluation cgroup itself; it
-    lives one level down (S42).
+
+def socket_path(judge_dir_path: str) -> str:
+    """The judge <-> sandbox socket. Passed to the judge as HEURENA_SOCKET.
+
+    **Inside the judge's directory, not the evaluation's**, because that
+    directory is what the judge's box mounts -- at `/box`. A socket one level
+    up would be outside the sandbox entirely, which is the failure this
+    placement exists to prevent (found by `test_e2e`: the judge started
+    cleanly and then could not connect).
+
+    The socket is 0666 because the connecting process is the box uid
+    (1000xx), not the driver. That is safe: the directory holding it is 0755
+    inside a 0700 evaluation tree, so nothing outside this evaluation can
+    reach it.
     """
-    return os.path.join(eval_cgroup_path, "judge")
+    return os.path.join(judge_dir_path, "rpc.sock")
 
 
-def judge_procs_file(eval_cgroup_path: str) -> str:
-    """Where the judge's pid goes."""
-    return os.path.join(judge_cgroup(eval_cgroup_path), "cgroup.procs")
-
-
-def socket_path(eval_dir_path: str) -> str:
-    """The judge <-> sandbox socket. Passed to the judge as HEURENA_SOCKET."""
-    return os.path.join(eval_dir_path, "rpc.sock")
-
-
-def entry_path(eval_dir_path: str, entry: str) -> str:
-    """The judge's executable, inside the evaluation directory."""
-    return os.path.join(eval_dir_path, entry)
+def entry_path(directory: str, entry: str) -> str:
+    """The judge's executable, inside its directory."""
+    return os.path.join(directory, entry)
 
 
 def log_path(eval_dir_path: str, name: str = "judge.out") -> str:
     return os.path.join(eval_dir_path, "logs", name)
-
-
-def memory_events(eval_cgroup_path: str) -> str:
-    """Where oom_group_kill is read from. Must be read before teardown."""
-    return os.path.join(eval_cgroup_path, "memory.events")
-
-
-def memory_peak(cgroup_path: str) -> str:
-    """A leaf's peak memory. Also only readable before teardown."""
-    return os.path.join(cgroup_path, "memory.peak")
-
-
-def memory_max(cgroup_path: str) -> str:
-    return os.path.join(cgroup_path, "memory.max")
-
-
-def memory_swap_max(cgroup_path: str) -> str:
-    return os.path.join(cgroup_path, "memory.swap.max")
-
-
-def oom_group(cgroup_path: str) -> str:
-    return os.path.join(cgroup_path, "memory.oom.group")
-
-
-def cgroup_kill(cgroup_path: str) -> str:
-    return os.path.join(cgroup_path, "cgroup.kill")
-
-
-def cgroup_procs(cgroup_path: str) -> str:
-    return os.path.join(cgroup_path, "cgroup.procs")
 
 
 def cli_identity() -> str:
@@ -104,3 +66,7 @@ def cli_identity() -> str:
     in logs so two sandboxes can be told apart.
     """
     return os.uname().nodename
+
+
+__all__ = ["eval_dir", "judge_dir", "player_dir", "socket_path", "entry_path",
+           "log_path", "cli_identity", "config"]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A five-in-a-row judge, and the reference for what a judge looks like.
+"""A five-in-a-row judge, and the reference for what a judge looks like now.
 
 It is deliberately small and deliberately complete: the protocol between a
 judge and two players, the violation handling, and the one `finish` that
@@ -7,23 +7,22 @@ settles the game. Everything a real judge does that this one skips --
 searching, heuristics, opening books -- belongs to the game, not to the
 sandbox, and is exactly the part an author should write themselves.
 
-What this file demonstrates:
+**What is new in this version.** `box.spawn(side)` takes one name. The source,
+the language, the command and the limits all come from the `/work` payload that
+the driver already has, so a judge cannot get any of them wrong. The old
+`spawn(name=..., files=..., command=..., limits=...)` is refused by the driver
+(契约 §2.3), which is why this fixture had to change in the same breath as
+the driver.
 
-  - a judge is an executable with a shebang; the sandbox chmods it and execs it
-  - it reads the socket path from the environment, not an argument
-  - it names its players ("black", "white"), it is not handed numbers
-  - `read_line(max_bytes=...)` is the only read; there is no unbounded mode
-  - a player breaking the line protocol raises Violation, with the name
-  - `finish` is called exactly once, and after it the process may die
-
-The wire protocol between the judge and the players is this judge's own
-invention -- four numbers per line, `row col` 1-based, newline-terminated
-including the last one. The sandbox knows none of it.
+**`CompileFailed` is caught here, but it does not have to be.** A pack that
+lets it escape still gets a correct result -- the driver writes
+`{side}_violation` / `compile_failed` before the verdict is taken. Catching it
+buys a specific sentence in the outcome, which is what this fixture shows.
 """
 
 import sys
 
-from rpc_client import Sandbox, Violation
+from rpc_client import CompileFailed, Sandbox, Violation
 
 BOARD = 8
 WIN = 5
@@ -31,39 +30,24 @@ WIN = 5
 #: A move is at most "8 8\n". Anything longer is not a move.
 MAX_LINE = 64
 
-#: Time each player gets, and how much of it may be CPU. Both are required;
-#: the sandbox rejects a spawn that leaves either out.
-PLAYER_WALL_MS = 20_000
-PLAYER_CPU_MS = 10_000
-PLAYER_MEM_MB = 64
-PLAYER_PROCS = 8
-
 
 def main() -> int:
     box = Sandbox()
     try:
-        black = box.spawn(
-            name="black",
-            files={"main.py": open("player_black.py", encoding="utf-8").read()},
-            command=["python3", "-u", "-I", "main.py"],
-            limits={"wallMs": PLAYER_WALL_MS, "cpuMs": PLAYER_CPU_MS,
-                    "memMb": PLAYER_MEM_MB, "procLimit": PLAYER_PROCS})
-
-        white = box.spawn(
-            name="white",
-            files={"main.py": open("player_white.py", encoding="utf-8").read()},
-            command=["python3", "-u", "-I", "main.py"],
-            limits={"wallMs": PLAYER_WALL_MS, "cpuMs": PLAYER_CPU_MS,
-                    "memMb": PLAYER_MEM_MB, "procLimit": PLAYER_PROCS})
+        handles = {}
+        for side in ("a", "b"):
+            try:
+                handles[side] = box.spawn(side)
+            except CompileFailed as e:
+                box.finish({
+                    "result": f"{side}_violation",
+                    "reason": "compile_failed",
+                    "detail": e.stderr[:2000],
+                })
+                return 0
 
         board = Board()
-        players = {"black": black, "white": white}
-        turn = "black"
-
-        # Black moves first. Each move is: send the board's last move, read the
-        # reply. The first turn has no previous move to report, so the judge
-        # sends nothing and just reads.
-        result = _play(box, board, players, turn)
+        result = _play(box, board, handles, "a")
 
     except Violation as v:
         # One exception for every way a player misbehaves: a line that never
@@ -71,8 +55,6 @@ def main() -> int:
         # player that stopped listening. The player's name is in the
         # exception, so there is nothing to guess.
         result = {"result": f"{v.player}_violation", "reason": v.kind}
-        box.finish(result)
-        return 0
 
     box.finish(result)
     return 0
@@ -81,13 +63,10 @@ def main() -> int:
 def _play(box, board, players, turn):
     """Alternate until someone wins, loses, or stops playing.
 
-    Each turn: send the opponent's last move, read one move back.
-
-    The first turn is the exception. A player that waits for input before
-    producing output -- the natural shape of a stdin/stdout program -- would
-    otherwise deadlock: black waits for a line, the judge waits for black's
-    line, and nothing moves until the wall clock. So black is told to move
-    first with an explicit marker, and white is later told what black played.
+    Each turn: send the opponent's last move, read one move back. The first
+    turn is the exception -- a player that waits for input before producing
+    output would otherwise deadlock, so `a` is told to move first with an
+    explicit marker.
     """
     last_move = None
     first = True
@@ -96,15 +75,13 @@ def _play(box, board, players, turn):
         player = players[turn]
 
         if first:
-            player.write("go\n")        # black's opening move
+            player.write("go\n")
             first = False
         else:
             player.write(f"{last_move[0]} {last_move[1]}\n")
 
         line = player.read_line(max_bytes=MAX_LINE)
         if line is None:
-            # End of stream between moves. The player is gone; the other one
-            # did not lose, so this is a forfeit rather than a win.
             return {"result": _other(turn) + "_win", "reason": f"{turn}_exited"}
 
         try:
@@ -126,17 +103,11 @@ def _play(box, board, players, turn):
 
 
 def _other(colour: str) -> str:
-    return "white" if colour == "black" else "black"
+    return "b" if colour == "a" else "a"
 
 
 class Board:
-    """Just enough of the rules to recognise a win.
-
-    Deliberately plain. A real judge would validate more (it does not check
-    that a move is in range before `place` does, for instance), and that is
-    fine: the point here is the shape of the judge, not the strength of the
-    game.
-    """
+    """Just enough of the rules to recognise a win."""
 
     def __init__(self, size: int = BOARD, win: int = WIN):
         self._size = size
