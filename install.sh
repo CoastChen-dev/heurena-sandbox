@@ -17,12 +17,15 @@
 # solved the same problem the same way; two packages with one install
 # convention is one thing to understand instead of two.
 #
-# **What is different from unisolate's installer.** unisolate refuses to
-# install onto /mnt because it reads its shim from the installed copy on every
-# spawn (89 ms vs 22 ms on 9p). heurena-sandbox has no such hot path -- it
-# writes one small file per evaluation and no more -- so there is no 9p check
-# here. Do not copy that check over "for consistency": it would reject a
-# deployment that is fine and there would be no symptom to explain why.
+# **What changed with isolate.** This used to require root at install time
+# because the sandbox ran as root; it does not any more, and neither does the
+# service. The package lands in the interpreter's site directory, which is
+# root-owned either way, so the install itself is still run with sudo -- but
+# the process it installs runs as an ordinary user in the `isolate` group.
+#
+# There is still no 9p check. The evaluation tree is on a native filesystem
+# because `--tmp-root` points there; the installed package is only read at
+# startup.
 
 set -eu
 
@@ -51,13 +54,20 @@ fi
 [ -f "$REPO/bin/heurena-sandbox" ] \
     || die "missing $REPO/bin/heurena-sandbox"
 
-# The sandbox runs judges as root and hands players to unisolate. Without it
-# nothing works, and the failure would otherwise appear at the first spawn.
-if ! "$PYTHON" -c 'import unisolate' 2>/dev/null; then
-    die "unisolate is not importable.
-       Install it first:  sudo ./install.sh   (in the unisolate repository)"
+# The sandbox hands every process -- the judge and both players -- to isolate.
+# Without it nothing works, and the failure would otherwise appear at the first
+# spawn. It is a setuid binary (4754 root:isolate), so the check is both that
+# it exists and that the account running the sandbox can use it.
+ISOLATE_BIN=${HEURENA_ISOLATE_BIN:-/usr/bin/isolate}
+[ -x "$ISOLATE_BIN" ] || die "$ISOLATE_BIN is missing or not executable.
+       apt install isolate   (IOI isolate, >= 2.6; 2.7 is what this targets)"
+ISOLATE_VER=$("$ISOLATE_BIN" --version 2>&1 | head -1)
+if ! "$ISOLATE_BIN" --box-id=1000 --cg --cleanup >/dev/null 2>&1; then
+    die "$ISOLATE_BIN cannot manage a box as $(id -un).
+       Usually the isolate group or the cgroup delegation:
+         usermod -aG isolate $(id -un)      (then log in again)
+         systemctl status isolate.service"
 fi
-UNISOLATE_VER=$("$PYTHON" -c 'import unisolate; print(unisolate.__version__)')
 
 # --- 2. destination --------------------------------------------------------
 
@@ -65,7 +75,7 @@ SITE=${HEURENA_PREFIX:-$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_pat
 DEST="$SITE/heurena_sandbox"
 
 say "  python     $(command -v "$PYTHON") ($("$PYTHON" -V 2>&1))"
-say "  unisolate  $UNISOLATE_VER"
+say "  isolate    $ISOLATE_VER"
 say "  source     $REPO"
 say "  install to $DEST"
 say ""

@@ -5,9 +5,10 @@ Take an evaluation package, run it, hand back a result or a reason it failed.
 It does not know what the code is for, whether anyone won, or what a good
 score is. It knows code, limits, processes, pipes and resources.
 
-A standalone subproject. It calls [`unisolate`](../unisolate/) for the cages
-and adds the layer above: the protocol, the lifecycle, the budget, the
-cleanup.
+A standalone subproject. It calls IOI **isolate** for the cages and adds the
+layer above: the protocol, the lifecycle, the budget, the cleanup. It creates
+no cgroups itself and does not need root -- isolate is the only setuid
+component.
 
 ---
 
@@ -68,17 +69,19 @@ budget dies whole. Both are kernel-enforced, and the difference is one file.
 ## Requirements
 
 - Linux with cgroup v2 (WSL2 works)
-- **root** -- cgroups and `unisolate` both need it
+- **No root.** The service account must be in the `isolate` group; isolate
+  itself is setuid root and is the only privileged component.
 - Python 3.10+
-- [`unisolate`](../unisolate/) installed on a native filesystem
+- IOI `isolate` >= 2.6 (2.7 is what this was measured on), with
+  `isolate.service` active
 
 ## Running
 
 ```bash
 sudo ./install.sh                               # once, and again after editing src/
-sudo heurena-sandbox --help
-sudo heurena-sandbox --show-token               # paste into the server's whitelist
-sudo heurena-sandbox --server-url https://...
+heurena-sandbox --help
+heurena-sandbox --show-token                    # paste into the server's whitelist
+heurena-sandbox --server-url https://...
 ```
 
 `install.sh` copies the package into the interpreter's site directory and the
