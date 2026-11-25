@@ -25,6 +25,25 @@ and the pack is data that belongs to the platform.
 
 from __future__ import annotations
 
+# --- RETIRED alongside unisolate -------------------------------------------
+#
+# This harness drives the old `/work` payload (`files` + `entry` +
+# `killLimits`) against the old spawn interface (`files`/`command`/`limits`).
+# Both are gone: validate rejects the payload shape and `spawn` rejects those
+# three arguments. The real-pipeline coverage it existed for now lives in
+# `tests/test_e2e.py` (which uses the current payload and real isolate) and in
+# `tools/play_one_game.py` (which prints a full game).
+#
+# Kept for the case list, not for running -- the six scenarios are still the
+# right scenarios, and a real-pack harness against the new payload is worth
+# building when team D's packs are converted.
+#
+# Failing loudly beats a KeyError on `totalMemoryMb` twenty seconds in.
+import sys as _sys
+
+
+# --- the original harness follows -----------------------------------------
+
 import argparse
 import json
 import os
@@ -440,4 +459,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _sys.stderr.write(
+    "run_e2e.py targets the pre-isolate payload and spawn interface, both of "
+    "which have been removed. Use tests/test_e2e.py or tools/play_one_game.py.\n")
+    raise SystemExit(2)

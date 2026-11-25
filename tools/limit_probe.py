@@ -36,6 +36,24 @@ regression of sandbox code. It is the evidence behind docs/测试报告.md §3.3
 
 from __future__ import annotations
 
+# --- RETIRED: this tool still drives unisolate -------------------------------
+#
+# `unisolate/` was deleted when the driver moved to isolate (`docs/最终架构-
+# isolate.md`). This tool was written against unisolate's `spawn`/`Handle`/
+# `cgroup` API and has not been ported, so it cannot run.
+#
+# It is kept rather than deleted because the *cases* are still the right
+# cases: "a player that forks without limit", "a judge that never closes its
+# socket". Porting it means rewriting the harness half against
+# `isolate_runner.run_in_box`, which is a piece of work in its own right and
+# not part of the migration's phase 1.
+#
+# Failing loudly beats an ImportError three frames down.
+import sys as _sys
+
+
+# --- the original tool follows ---------------------------------------------
+
 import argparse
 import os
 import sys
@@ -225,4 +243,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    _sys.stderr.write(
+    "this tool still targets unisolate, which has been removed. "
+    "It has not been ported to isolate; see the note at the top of the file.\n")
+    raise SystemExit(2)
