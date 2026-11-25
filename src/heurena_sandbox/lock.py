@@ -1,14 +1,14 @@
 """One sandbox per machine, enforced with a lock file.
 
-Why this is a hard refusal and not a warning: unisolate's uid pool is
-**per-process**. Two sandboxes on one host each hand out slot 0, so two live
-players end up with the same uid -- and processes sharing a uid can signal each
-other and read each other's `/proc/<pid>/environ`. That breaks the one thing
-the ledger insists on for fairness (U3: at least you cannot cheat). The two
-would also share a device token, so the server's one-poll-per-token rule would
-have them evicting each other.
+Why this is a hard refusal and not a warning: the sandbox owns a fixed range
+of isolate box ids (config.BOX_ID_FIRST..LAST), and two instances would
+`--cleanup` and `--init` the same ids under each other. The result is not a
+slowdown: one evaluation's `--init` wipes the other's box directory mid-run,
+and the player that was running in it dies for no reason it can see. Both
+instances would also share a device token, so the server's one-poll-per-token
+rule would have them evicting each other.
 
-The failure is silent and it is a security failure, so a warning is not enough.
+The failure is silent and it corrupts results, so a warning is not enough.
 
 `flock` rather than a pid file: a pid file survives a crash and either blocks
 the restart that should fix things, or gets adopted by whatever process happens

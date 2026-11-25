@@ -3,31 +3,38 @@
 The shape:
 
     run()
-      _prepare()       directory, cgroup, budget, chmod, socket
-      _start_judge()   exec the entry, put its pid in EV/judge/
+      _prepare()       directory tree, socket, box for the judge
+      _start_judge()   `--run` the entry inside its box
       _serve()         the RPC loop, with the wall clock as select's timeout
-      _settle()        reap the judge, snapshot the cgroup, decide
-      _teardown()      remove the tree and the directory
+      _settle()        read the judge's meta, decide
+      _teardown()      stop the judge, release every box, remove the tree
       _report()        post the result, with backoff
 
 The order of the last three is not negotiable and is explained where each one
-is called, because each ordering constraint has bitten a real design already:
+is called:
 
-  - `_settle` before `_teardown`: two of the decision's inputs live in the
-    cgroup and are gone once it is removed.
+  - `_settle` before `_teardown`: the judge's facts live in a meta file, and
+    the run's own cleanup is what makes the box reusable.
   - `_report` after `_teardown`: a claim that the evaluation ended must not
-    arrive while it is still holding memory and slots.
+    arrive while it is still holding memory and box ids.
   - `_report` inside a nested try: teardown does many fallible things, and
     none of them may prevent the server from being told.
 
-**Player handles.** unisolate's `Handle` must be closed, and closing is what
-returns the uid. Every handle is kept in this object and closed in teardown,
-whether the judge asked for it or not. A handle that was never closed holds a
-uid for the life of the sandbox.
+**What changed from the unisolate version, and why it is simpler.** There is no
+cgroup to create, budget, kill or remove: isolate owns the cgroup and the
+driver only names a limit. There is no uid pool: a box id *is* the uid owner,
+and `BoxPool` hands those out. The judge is no longer "outside the sandbox with
+a cgroup around it" -- it is a fifth process in a box of its own, with
+`judgeMemMb` as a hard `--cg-mem`, which is the only way a non-root driver can
+bound it (`最终架构` §6.1).
 
-**Threading.** One instance, one thread. `budget.release` is the only call
-that crosses threads and it takes the lock itself. Nothing else here is
-shared.
+**The judge's box is not optional.** It is the difference between "a judge with
+a runaway loop takes the host down" and "a judge with a runaway loop is killed
+and the evaluation is retried". A judge that is OOM-killed is
+`internal_error`, never a player's loss (`最终架构` §6.1).
+
+**Threading.** One instance, one thread. `budget.release` is the only call that
+crosses threads and it takes the lock itself. Nothing else here is shared.
 """
 
 from __future__ import annotations
@@ -36,25 +43,26 @@ import os
 import shutil
 import time
 
-from . import config, handlers, judge_process, paths, rpc, validate, verdict
+from . import (boxpool, config, facts, handlers, isolate_runner, paths, rpc,
+               rpc_client, validate, verdict)
 
 
 class Evaluation:
     """A single dispatch. Construct, then `run()` on its own thread."""
 
-    def __init__(self, task: validate.Task, *, server, budget, log,
-                 sandbox_root: str, tmp_root: str):
+    def __init__(self, task: validate.Task, *, server, budget, pool, log,
+                 tmp_root: str):
         self._task = task
         self._server = server
         self._budget = budget
+        self._pool = pool
         self._log = log
-        self._sandbox_root = sandbox_root
         self._tmp_root = tmp_root
 
-        self._ev: str | None = None             # cgroup path
-        self._dir: str | None = None            # directory
+        self._dir: str | None = None
+        self._judge_dir: str | None = None
         self._rpc: rpc.RpcServer | None = None
-        self._judge: judge_process.JudgeProcess | None = None
+        self._judge: "judge_box.JudgeRun | None" = None
 
         self._ops: handlers.Handlers | None = None
         self._deadline: float = 0.0
@@ -67,16 +75,14 @@ class Evaluation:
             verdict.INTERNAL_ERROR, "the evaluation never reached a verdict")
         try:
             self._prepare()
-            self._start_judge()
 
             result = self._serve()
 
-            snapshot = self._settle(result)
+            observed = self._settle(result)
             outcome = verdict.decide(
                 wall_hit=result.wall_hit,
-                exit_status=self._judge.exit_status,
+                judge=observed,
                 finished_outcome=result.outcome,
-                snapshot=snapshot,
                 judge_log=self._judge.log_tail(config.MAX_DETAIL_BYTES)
                 if self._judge else b"",
             )
@@ -107,65 +113,53 @@ class Evaluation:
     # --- prepare ----------------------------------------------------------
 
     def _prepare(self) -> None:
-        """Create everything the evaluation needs, in dependency order.
+        """Create the directory tree, the socket and the judge's box.
 
-        Sets the budget *before* the judge can allocate: memory.max on a
-        cgroup that already holds a running process is a limit the process got
-        to pass on its way in.
-
-        `EV/judge/` exists because a cgroup with controllers delegated to its
-        children cannot hold processes itself (EBUSY), and EV must delegate so
-        its players get memory.max.
+        `EV/` is 0700 because it holds player source; each player directory
+        (`EV/a`, `EV/b`) is 0777 because the writer inside it is the box uid,
+        not this process (`最终架构` §一.1). The judge directory is 0755 and
+        **not** 0700: the box uid has to `chdir` into it and exec the entry,
+        and a 0700 directory owned by the driver makes that `Permission
+        denied` (measured).
         """
-        import unisolate
-        from unisolate import cgroup
-
-        token = os.path.basename(self._sandbox_root)
-
-        self._dir = paths.eval_dir(self._task.key)
-        self._ev = paths.eval_cgroup(self._sandbox_root, self._task.key)
+        self._dir = paths.eval_dir(self._tmp_root, self._task.key)
 
         # A key is supposed to be unique per dispatch. If one is already in
         # use, the server generated a duplicate or re-sent an old one -- and
-        # silently adopting the existing directory and cgroup would run two
-        # evaluations under one budget. Checked explicitly because
-        # `cgroup.create_group` is idempotent and would say nothing.
-        if os.path.exists(self._dir) or os.path.isdir(self._ev):
+        # silently adopting the existing directory would run two evaluations
+        # under one tree.
+        if os.path.exists(self._dir):
             raise _Refused(
                 verdict.KEY_DUPLICATE,
                 f"key {self._task.key!r} is already in use on this host; "
                 f"the server's key generation produced a duplicate")
 
-        # 0700: the evaluation directory holds player source. The default
-        # umask would make it 0755 and readable by anyone else on the box.
         os.makedirs(self._dir, mode=0o700)
         os.makedirs(os.path.join(self._dir, "logs"), mode=0o700, exist_ok=True)
         os.makedirs(os.path.join(self._dir, "tmp"), mode=0o700, exist_ok=True)
 
-        self._write_files()
+        self._judge_dir = os.path.join(self._dir, "judge")
+        os.makedirs(self._judge_dir, mode=0o755)
+        os.chmod(self._judge_dir, 0o755)
 
-        cgroup.create_group(self._ev)
-
-        # The budget, in three writes, all required. Without swap.max a child
-        # can exceed memory.max by swapping and never trip the OOM killer;
-        # without oom.group the kernel picks a victim and may poison a rating.
-        cgroup.set_budget(self._ev, self._task.mem_mb)
-        _write_text(paths.oom_group(self._ev), "1")
-
-        os.makedirs(paths.judge_cgroup(self._ev), exist_ok=True)
-
-        # The six operations need the cgroup path (spawn parents players
-        # there) and the player limit, so they are built here rather than in
-        # __init__.
-        self._ops = handlers.Handlers(
-            task=self._task, ev_cgroup=self._ev, log=self._log,
-            evaluation=self._task.key)
-
+        self._write_judge_files()
         self._copy_rpc_client()
 
-        socket_path = paths.socket_path(self._dir)
+        # Keep only the player files this dispatch actually declares. The
+        # players' directories are created at spawn, not here, because a
+        # compile failure should not leave a directory behind with no owner.
+        self._ops = handlers.Handlers(
+            task=self._task, pool=self._pool, ev_root=self._dir,
+            log=self._log, evaluation=self._task.key)
+
+        socket_path = paths.socket_path(self._judge_dir)
         self._rpc = rpc.RpcServer(socket_path)
         self._rpc.listen()
+        # The judge runs as a 1000xx uid inside a box; connect(2) needs write
+        # permission on the socket inode, and `rpc` makes it 0600. 0666 is
+        # safe here -- the socket lives in a 0700 directory, so no one outside
+        # this evaluation can reach it.
+        os.chmod(socket_path, 0o666)
 
         self._deadline = _deadline_from(self._task, self._dispatched_at)
         if self._dispatched_at is None:
@@ -174,26 +168,30 @@ class Evaluation:
                 "instead of at dispatch, so a wall_killed result may arrive "
                 "after the key expires", self._task.key)
 
-        self._log.info("%s: prepared %s (%d MB, %d players max, %d ms wall)",
-                       self._task.key, self._ev, self._task.mem_mb,
-                       self._task.max_players, self._task.wall_ms)
+        self._log.info("%s: prepared %s (%d MB/player, %d MB judge, %d players "
+                       "max, %d ms evaluation wall)",
+                       self._task.key, self._dir, self._task.player_mem_mb,
+                       self._task.judge_mem_mb, self._task.max_players,
+                       self._task.evaluation_wall_ms)
 
-    def _write_files(self) -> None:
-        """Write the package. Every file 0644, then the entry 0755.
+        self._start_judge()
 
-        `files` cannot express a mode, so the sandbox decides: sources are
-        readable data, and exactly one file -- the entry -- is a program. The
-        judge author supplies the shebang; an entry without one fails to exec
-        and shows up as `judge_crashed` with the OS message in the detail.
+    def _write_judge_files(self) -> None:
+        """Write the pack. Every file 0644, then the entry 0755.
+
+        `judge.files` cannot express a mode, so the sandbox decides: sources
+        are readable data, and exactly one file -- the entry -- is a program.
+        The judge author supplies the shebang; an entry without one fails to
+        exec and shows up as `judge_crashed` with the OS message in the detail.
         """
-        assert self._dir is not None
-        for name, content in self._task.files.items():
-            path = os.path.join(self._dir, name)
+        assert self._judge_dir is not None
+        for name, content in self._task.judge.files.items():
+            path = os.path.join(self._judge_dir, name)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(content)
             os.chmod(path, 0o644)
 
-        entry = paths.entry_path(self._dir, self._task.entry)
+        entry = paths.entry_path(self._judge_dir, self._task.judge.entry)
         os.chmod(entry, 0o755)
 
     def _copy_rpc_client(self) -> None:
@@ -204,51 +202,48 @@ class Evaluation:
         self-contained file is what makes the judge's world exactly its
         evaluation directory.
 
-        `languages.py` is copied for the same reason and by the same rule: a
-        judge that wants to run a C++ submission asks this module for the
-        compile command instead of writing one itself. One copy, shipped by
-        the sandbox, so every pack gets the same numbers.
+        `languages.py` is **not** copied any more: under the new interface a
+        pack does not choose a compile command, so it has no use for the
+        table (`契约` §2.3's "five lines become one").
         """
-        assert self._dir is not None
+        assert self._judge_dir is not None
         package = os.path.dirname(os.path.abspath(__file__))
-        for module in ("rpc_client.py", "languages.py"):
-            source = os.path.join(package, module)
-            shutil.copyfile(source, os.path.join(self._dir, module))
-            os.chmod(os.path.join(self._dir, module), 0o644)
+        source = os.path.join(package, "rpc_client.py")
+        shutil.copyfile(source, os.path.join(self._judge_dir, "rpc_client.py"))
+        os.chmod(os.path.join(self._judge_dir, "rpc_client.py"), 0o644)
 
     # --- the judge --------------------------------------------------------
 
     def _start_judge(self) -> None:
-        """Exec the entry and put its pid where the budget is enforced.
+        """Start the judge inside a box of its own.
 
-        The pid goes into EV/judge/cgroup.procs, not EV/cgroup.procs: EV
-        delegates controllers so its children get memory.max, and a cgroup
-        that delegates cannot hold processes.
+        Its limits are the driver's, not the pack's: `--cg-mem=judgeMemMb` is
+        the pack's declared ceiling for the judge (contract §3), `--processes`
+        is headroom for a judge that forks, and its clocks are the evaluation
+        wall clock -- a judge still running when the evaluation's wall clock
+        expires has run out of time by definition.
+
+        Failure here is `_Refused(JUDGE_CRASHED)`: nothing was started, so
+        nothing has a verdict to give, and the server's retry policy is what
+        should handle it.
         """
-        assert self._dir is not None and self._ev is not None
+        from . import judge_box
 
-        env = judge_process.build_env(
-            socket_path=paths.socket_path(self._dir),
-            home=self._dir)
+        assert self._dir is not None and self._judge_dir is not None
 
-        self._judge = judge_process.JudgeProcess(cwd=self._dir, env=env)
-        entry = paths.entry_path(self._dir, self._task.entry)
         try:
-            pid = self._judge.start(entry)
-        except judge_process.JudgeStartError as e:
-            # Nothing was exec'd, so nothing has a verdict to give. Reported
-            # as a crash because that is what the server's retry policy should
-            # treat it as: the package could not run.
+            self._judge = judge_box.start(
+                pool=self._pool,
+                judge_dir=self._judge_dir,
+                entry=self._task.judge.entry,
+                socket_path=paths.socket_path(self._judge_dir),
+                home=self._dir,
+                mem_mb=self._task.judge_mem_mb,
+                wall_ms=self._task.evaluation_wall_ms,
+                log=self._log,
+                evaluation=self._key)
+        except judge_box.JudgeStartError as e:
             raise _Refused(verdict.JUDGE_CRASHED, str(e)) from e
-
-        try:
-            _write_text(paths.judge_procs_file(self._ev), str(pid))
-        except OSError as e:
-            self._log.error("%s: could not place judge pid %d: %s",
-                            self._key, pid, e)
-            # Keep going: a judge outside the budget still runs, and its
-            # result is still worth reporting. The budget simply does not
-            # cover it, which the log line records.
 
     # --- the RPC loop -----------------------------------------------------
 
@@ -277,13 +272,6 @@ class Evaluation:
         result = _ServeResult()
 
         while True:
-            # A judge that is gone will never connect. Checked every tick
-            # rather than only on EOF, because there is no EOF to wait for
-            # until it has connected at least once.
-            if self._judge_exited_early():
-                result.reason = "judge exited before finishing"
-                return result
-
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
                 result.wall_hit = True
@@ -294,6 +282,15 @@ class Evaluation:
                 max(0.0, min(remaining, config.SELECT_TICK_S)))
 
             if event.kind == rpc.KIND_TICK:
+                # Only when there is nothing to read is the judge's exit the
+                # most interesting thing. **Order matters**: a judge that
+                # called `finish` and then exited is gone, and checking the
+                # process first would report `judge_crashed` for an evaluation
+                # that had already settled. That is exactly what happened the
+                # first time (see `test_an_oversized_outcome_is_refused`).
+                if self._judge_exited_early():
+                    result.reason = "judge exited before finishing"
+                    return result
                 continue
 
             if event.kind == rpc.KIND_EOF:
@@ -318,46 +315,41 @@ class Evaluation:
                 return result
 
     def _judge_exited_early(self) -> bool:
-        """Whether the judge process ended without the loop being told.
+        """Whether the judge ended without the loop being told.
 
-        `poll` is non-blocking, so this costs one waitpid per tick. Without it
-        a crashed judge is indistinguishable from a silent one for as long as
-        the wall clock allows.
+        Without it a crashed judge is indistinguishable from a silent one for
+        as long as the wall clock allows.
         """
-        return self._judge is not None and self._judge.poll() is not None
-
-
-
-    # --- operations -------------------------------------------------------
-
-
-
-
-
-
-
+        return self._judge is not None and self._judge.poll()
 
     # --- settle -----------------------------------------------------------
 
-    def _settle(self, result: "_ServeResult") -> verdict.Snapshot:
-        """Reap the judge, then read the facts that teardown will destroy.
+    def _settle(self, result: "_ServeResult") -> dict:
+        """Reap the judge, then read its facts.
 
-        Both orderings here matter and both have a reason:
-
-          - The judge gets SIGKILL'd whether or not it finished. After
-            `finish` it has nothing left to contribute, and a judge that
-            loops forever after finishing would burn until teardown.
-          - The snapshot is taken before teardown. `oom_group_kill` and the
-            per-player peaks live in the cgroup, and `remove_tree` is what
-            makes them unreadable.
+        The judge is stopped whether or not it finished. After `finish` it has
+        nothing left to contribute, and a judge that loops forever after
+        finishing would burn until teardown.
         """
-        assert self._judge is not None and self._ev is not None
-
+        assert self._judge is not None
         grace = (config.JUDGE_EXIT_GRACE_S if result.finished
                  else config.JUDGE_KILL_WAIT_S)
-        self._judge.kill_then_reap(grace)
+        observed = self._judge.finish(grace)
 
-        return _read_snapshot(self._ev)
+        # Contract §2.2: a pack that does not catch `CompileFailed` still
+        # produces a correct result. Such a judge dies with the traceback and
+        # never calls `finish`, so the driver supplies the outcome itself --
+        # otherwise a submission that does not build would be reported as a
+        # judge crash, which is both wrong and unactionable.
+        if result.outcome is None and self._ops is not None:
+            supplied = self._ops.compile_failure_outcome()
+            if supplied is not None:
+                result.outcome = supplied
+                result.finished = True
+                self._log.info("%s: the judge never finished; recorded a "
+                               "compile failure from the driver instead",
+                               self._key)
+        return observed
 
     # --- teardown ---------------------------------------------------------
 
@@ -368,12 +360,10 @@ class Evaluation:
         tolerate its subject being absent. Teardown's job is to finish, not to
         report -- failures are the verdict's business and `_report`'s.
         """
-        _quiet(self._ops.close_all)
+        _quiet(self._ops.close_all if self._ops else None)
         _quiet(self._close_rpc)
         _quiet(self._close_judge)
-        _quiet(self._remove_cgroup)
         _quiet(self._remove_dir)
-
 
     def _close_rpc(self) -> None:
         if self._rpc is not None:
@@ -384,24 +374,24 @@ class Evaluation:
         if self._judge is not None:
             self._judge.close()
 
-    def _remove_cgroup(self) -> None:
-        """Kill anything still in the tree, then remove it.
-
-        A second kill even though the judge was reaped: a player may have
-        escaped into the host's pid table after its handle closed, and the
-        evaluation's cgroup kill is the one write that covers the whole tree.
-        """
-        if self._ev is None:
-            return
-        from unisolate import cgroup
-        ok = cgroup.remove_tree(self._ev)
-        if not ok and os.path.isdir(self._ev):
-            self._log.warning("%s: cgroup %s could not be removed", self._key, self._ev)
-
     def _remove_dir(self) -> None:
+        """Remove the tree. Best effort.
+
+        A file the box uid wrote is owned by 1000xx, and this process cannot
+        unlink it. That is what `--cleanup` would have fixed on the box side,
+        but the *external* directory is not cleanaed by `--cleanup` -- it is
+        only unmounted. So a leftover artifact becomes a file in a 0700
+        directory that nobody can read; the next start's `_clean_tmp` sees a
+        directory it recognises and gives up on it the same way. Acceptable:
+        the directory is empty of anything secret, and the alternative is
+        running as root, which the whole migration exists to avoid.
+        """
         if self._dir is None:
             return
         shutil.rmtree(self._dir, ignore_errors=True)
+        if os.path.isdir(self._dir):
+            self._log.debug("%s: %s could not be fully removed (files owned by "
+                            "the box uid)", self._key, self._dir)
 
     # --- report -----------------------------------------------------------
 
@@ -454,10 +444,20 @@ class Evaluation:
 
     # --- small things -----------------------------------------------------
 
-
     @property
     def _key(self) -> str:
         return self._task.key
+
+    def judge_log(self) -> str:
+        """What the judge printed, decoded. For acceptance tools, not the report.
+
+        The reported detail already carries the tail; this is the whole ring
+        buffer, which is what a "show me the game" tool wants.
+        """
+        if self._judge is None:
+            return ""
+        return self._judge.log_tail(config.JUDGE_LOG_BYTES).decode(
+            "utf-8", errors="replace")
 
     def set_dispatched_at(self, dispatched_at: float | None) -> None:
         """Give this evaluation the server's dispatch time before it runs.
@@ -485,16 +485,6 @@ class _ServeResult:
                 f"reason={self.reason!r})")
 
 
-class _Reply(Exception):
-    """An application-level refusal that becomes an error reply."""
-
-    def __init__(self, kind: str, message: str, reason: str = ""):
-        self.kind = kind
-        self.message = message
-        self.reason = reason
-        super().__init__(message)
-
-
 class _Refused(Exception):
     """The evaluation could not start, for a reason the server should know."""
 
@@ -515,16 +505,11 @@ def _deadline_from(task: validate.Task, dispatched_at: float | None) -> float:
     later than the server's key expiry, and every `wall_killed` result would
     arrive a hop too late to be accepted.
 
-    `dispatched_at` is a unix timestamp already parsed from the response's
-    `Date` header by `server.py` -- one place converts, and this is not it.
-    Second granularity is what `Date` offers, which is plenty against a wall
-    clock measured in tens of seconds.
-
     A missing timestamp degrades to counting from now: the old, slightly
     generous behaviour. The caller logs it, because it means a wall-killed
     result may miss its window.
     """
-    window = task.wall_ms / 1000.0
+    window = task.evaluation_wall_ms / 1000.0
     elapsed = 0.0
     if dispatched_at is not None:
         try:
@@ -540,59 +525,6 @@ def _describe(exc: BaseException) -> str:
     return text if len(text) <= 400 else text[:397] + "..."
 
 
-def _read_snapshot(ev_cgroup: str) -> verdict.Snapshot:
-    """Read the two facts that disappear with the cgroup.
-
-    `oom_group_kill` from the evaluation's own memory.events, and each
-    player's peak from its leaf. Leaves are found by walking, because
-    unisolate names them `child-<pid>-<n>` and the sandbox deliberately does
-    not track those names.
-
-    A leaf's name is not the player's name -- unisolate does not know about
-    player names. The peak is still attributable, because the walk yields each
-    leaf separately and the judge's own `wait` results give per-player peaks;
-    this snapshot is the fallback for the case where the judge is dead and
-    nobody else can report.
-    """
-    oom_group_kill = 0
-    try:
-        with open(paths.memory_events(ev_cgroup)) as f:
-            for line in f:
-                key, _, value = line.partition(" ")
-                if key == "oom_group_kill":
-                    oom_group_kill = int(value)
-    except (OSError, ValueError):
-        pass
-
-    peaks: dict[str, int] = {}
-    for leaf in _walk_leaves(ev_cgroup):
-        try:
-            with open(paths.memory_peak(leaf)) as f:
-                peaks[os.path.basename(leaf)] = int(f.read().strip()) // 1024
-        except (OSError, ValueError):
-            continue
-
-    return verdict.Snapshot(oom_group_kill=oom_group_kill, peaks_kb=peaks)
-
-
-def _walk_leaves(root: str) -> list[str]:
-    found = []
-    for directory, subdirs, _files in os.walk(root):
-        for name in subdirs:
-            if name.startswith("child-"):
-                found.append(os.path.join(directory, name))
-    return found
-
-
-def _write_text(path: str, value: str) -> None:
-    with open(path, "w") as f:
-        f.write(value)
-
-
-
-
-
-
 def _quiet(fn) -> None:
     """Run a teardown step, swallowing anything it raises.
 
@@ -600,6 +532,8 @@ def _quiet(fn) -> None:
     after it -- and the report after them -- from running. A cleanup that
     stops halfway is worse than one that skips a step loudly.
     """
+    if fn is None:
+        return
     try:
         fn()
     except Exception:                           # noqa: BLE001

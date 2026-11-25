@@ -9,12 +9,21 @@ close, so the gate never runs. Admission is the only test.
 
 **One evaluation thread each.** The judge is synchronous -- one request, one
 reply -- so a thread per evaluation is the simplest thing that works, and
-there is nothing to share between them except the budget.
+there is nothing to share between them except the budget and the box pool.
 
 **Nothing is joined until shutdown.** The main loop starts a thread and
 forgets it. The evaluation releases its own budget entry and cleans its own
 directory; joining would make the poller wait on work that can take thirty
 seconds.
+
+**No cgroups and no watchdog process.** The old supervisor created a cgroup
+tree and started a separate watchdog to `cgroup.kill` it if the sandbox died.
+With isolate, each box is its own cgroup with `--cg`, and isolate's own
+`--cleanup` is the kill that covers it. What replaces the watchdog is the
+startup sweep: a box that outlived a crashed sandbox is found by `boxpool`'s
+`sweep` and cleaned before any evaluation runs. That is a weaker guarantee --
+it cleans on the *next* start rather than immediately -- and it is enough
+because the leaked thing is a bounded set of ids in a range of a thousand.
 """
 
 from __future__ import annotations
@@ -23,10 +32,9 @@ import os
 import shutil
 import signal
 import threading
-import time
 
 from . import budget as budget_mod
-from . import config, paths, validate
+from . import boxpool, config, validate
 from .evaluation import Evaluation
 from .server import Server
 
@@ -45,15 +53,12 @@ class Supervisor:
         self._lock = lock
         self._log = log
 
-        self._sandbox_root = paths.sandbox_root(token[:12])
         self._budget = budget_mod.Budget(reserve_mb=reserve_mb)
+        self._pool = boxpool.BoxPool()
 
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._threads_lock = threading.Lock()
-
-        self._watchdog_proc = None
-        self._watchdog_write_fd = -1
 
         #: Why the loop stopped, when the reason matters to the exit code.
         #: A rejected token is not a normal stop -- it means the operator has
@@ -67,10 +72,9 @@ class Supervisor:
         self._install_signal_handlers()
         self._clean_start()
 
-        self._log.info("sandbox starting: %s", self._sandbox_root)
+        self._log.info("sandbox starting: boxes %d..%d, tmp %s",
+                       self._pool.first, self._pool.last, self._tmp_root)
         self._log.info("capacity: %s", self._budget.describe())
-
-        self._start_watchdog()
 
         try:
             self._loop()
@@ -131,8 +135,9 @@ class Supervisor:
             self._report_invalid(work.body, e.detail)
             return
 
-        if not self._budget.can_accept(task.mem_mb, task.max_players):
-            detail = self._budget.why_not(task.mem_mb, task.max_players)
+        promised = _promised_mb(task)
+        if not self._budget.can_accept(promised):
+            detail = self._budget.why_not(promised)
             self._log.info("%s: refused, %s", task.key, detail)
             # Refused, not failed: the server should re-dispatch this
             # elsewhere rather than record a failure against the game.
@@ -145,17 +150,17 @@ class Supervisor:
             self._sleep(config.REFUSE_BACKOFF_S)
             return
 
-        self._budget.reserve(task.key, task.mem_mb, task.max_players)
-        self._log.info("%s: accepted (%d MB, %d players) -- %s",
-                       task.key, task.mem_mb, task.max_players,
+        self._budget.reserve(task.key, promised)
+        self._log.info("%s: accepted (%d MB promised, %d players) -- %s",
+                       task.key, promised, len(task.players),
                        self._budget.describe())
 
         evaluation = Evaluation(
             task,
             server=self._server,
             budget=self._budget,
+            pool=self._pool,
             log=self._log,
-            sandbox_root=self._sandbox_root,
             tmp_root=self._tmp_root,
         )
         evaluation.set_dispatched_at(getattr(work, "dispatched_at", None))
@@ -167,55 +172,6 @@ class Supervisor:
             self._threads.append(thread)
         thread.start()
 
-    # --- watchdog ---------------------------------------------------------
-
-    def _start_watchdog(self) -> None:
-        """Start the process that kills this tree if we die.
-
-        The write end of the pipe stays in our fd table and is never closed
-        explicitly: closing it looks exactly like dying, and the watchdog would
-        kill a tree that is about to be cleaned up properly. The process
-        exiting closes it, which is the signal we want.
-
-        Best effort. If the watchdog cannot start, the sandbox keeps running:
-        losing the crash guarantee is bad, but refusing to run at all is worse,
-        and the next startup's cleanup covers the residue either way.
-        """
-        import subprocess
-        import sys
-
-        os.makedirs(self._sandbox_root, mode=0o755, exist_ok=True)
-
-        read_fd, write_fd = os.pipe()
-        watchdog = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "watchdog.py")
-        try:
-            proc = subprocess.Popen(
-                [sys.executable, "-S", "-B", watchdog,
-                 self._sandbox_root, str(read_fd)],
-                # The read end is the only thing it gets. Everything else --
-                # including the write end, which would make the pipe never
-                # close -- must stay out of the child.
-                pass_fds=(read_fd,),
-                close_fds=True,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True)
-        except OSError as e:
-            os.close(read_fd)
-            os.close(write_fd)
-            self._log.warning("watchdog did not start (%s); a crash would "
-                              "leave processes running until the next start", e)
-            return
-
-        os.close(read_fd)               # only the watchdog holds it now
-        # Keep the write end alive for the process's lifetime. Stored on the
-        # instance so nothing can collect it.
-        self._watchdog_write_fd = write_fd
-        self._watchdog_proc = proc
-        self._log.debug("watchdog pid %d guarding %s", proc.pid, self._sandbox_root)
-
     # --- startup cleanup --------------------------------------------------
 
     def _clean_start(self) -> None:
@@ -226,10 +182,10 @@ class Supervisor:
         do, even when the path looks unused today.
 
         Safe because nothing can be running at startup: anything found is from
-        a run that died.
+        a run that died, and the sandbox's lock is already held.
         """
         self._clean_tmp()
-        self._clean_cgroup()
+        self._pool.sweep(log=self._log)
 
     def _clean_tmp(self) -> None:
         if not os.path.isdir(self._tmp_root):
@@ -245,26 +201,18 @@ class Supervisor:
                 self._log.warning("leaving %s alone: not a sandbox directory", path)
                 continue
             shutil.rmtree(path, ignore_errors=True)
-            removed += 1
+            # Files the box uid wrote (a compiled artifact) cannot be unlinked
+            # by this process, so the directory may survive. Say so once rather
+            # than pretending the sweep worked.
+            if os.path.isdir(path):
+                self._log.warning("%s could not be fully removed: its files "
+                                  "belong to a box uid from the previous run",
+                                  path)
+            else:
+                removed += 1
         if removed:
             self._log.info("cleared %d leftover evaluation director%s",
                            removed, "y" if removed == 1 else "ies")
-
-    def _clean_cgroup(self) -> None:
-        """Remove our own cgroup tree, and only ours.
-
-        unisolate's `sweep_orphans` handles `child-*` and `host-*`; the
-        `<key>` level is ours. We do not call it: it would also touch trees
-        belonging to anything else using unisolate on this host.
-        """
-        if not os.path.isdir(self._sandbox_root):
-            return
-        try:
-            from unisolate import cgroup
-            cgroup.remove_tree(self._sandbox_root)
-            self._log.info("removed leftover cgroup tree %s", self._sandbox_root)
-        except Exception as e:                  # noqa: BLE001
-            self._log.warning("could not clear %s: %s", self._sandbox_root, e)
 
     # --- shutdown ---------------------------------------------------------
 
@@ -283,12 +231,13 @@ class Supervisor:
         self._stop.set()
 
     def _shutdown(self) -> None:
-        """Kill what is running, remove what is ours, and return.
+        """Stop what is running and remove what is ours.
 
-        `cgroup.kill` before joining, not after: an evaluation thread may be
-        blocked in select waiting for a judge that is already dead, and killing
-        the tree closes the socket, which releases it. Joining first would sit
-        there until the deadline.
+        Each evaluation thread owns its boxes and closes them in its own
+        teardown, so waiting for the threads is what releases the ids. A thread
+        blocked in `select` is released by its judge's socket closing, which
+        `Evaluation._teardown` does -- so the join is bounded by the judge's
+        own kill wait, not by the wall clock.
         """
         self._stop.set()
 
@@ -297,45 +246,16 @@ class Supervisor:
 
         if alive:
             self._log.info("stopping %d evaluation(s)", len(alive))
-            # Kill the whole tree first: an evaluation thread blocked in
-            # select is released by its socket closing, which this does.
-            self._remove_cgroup_tree()
             for thread in alive:
                 thread.join(timeout=config.JUDGE_KILL_WAIT_S + 2.0)
-        else:
-            # No evaluations, but the tree still exists -- and the watchdog
-            # exits when its tree is gone. Removing it here is what lets the
-            # watchdog see its cue, so this is not tidiness.
-            self._remove_cgroup_tree()
 
+        # Anything still in the pool after the threads are gone is a leak from
+        # a thread that did not finish. Sweeping is cheap and it is the one
+        # thing that must not wait for the next start.
+        self._pool.sweep(log=self._log)
         _quiet_rmtree(self._tmp_root)
 
-        # With the tree gone, the watchdog has nothing to guard and exits on
-        # its next check. Give it a moment rather than leaving an orphan.
-        proc = self._watchdog_proc
-        if proc is not None:
-            try:
-                proc.wait(timeout=3.0)
-            except Exception:                   # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:               # noqa: BLE001
-                    pass
-                proc.wait(timeout=2.0)
-
         self._log.info("stopped")
-
-    def _remove_cgroup_tree(self) -> None:
-        """Remove our cgroup tree, whether or not anything is running in it."""
-        if not os.path.isdir(self._sandbox_root):
-            return
-        try:
-            from unisolate import cgroup
-            if not cgroup.remove_tree(self._sandbox_root):
-                self._log.warning("%s could not be removed; something is still "
-                                  "in it", self._sandbox_root)
-        except Exception as e:                  # noqa: BLE001
-            self._log.error("could not clear %s: %s", self._sandbox_root, e)
 
     # --- helpers ----------------------------------------------------------
 
@@ -413,15 +333,27 @@ class Supervisor:
         })
 
 
+def _promised_mb(task: validate.Task) -> int:
+    """What one evaluation promises the memory account.
+
+    The two limits its boxes will enforce, added: `playerMemMb` per player box
+    (at most two), and `judgeMemMb` for the judge's. That is a ceiling rather
+    than an estimate, which is what admission wants -- a task that promised
+    2 GB and used 200 MB still has to be assumed capable of using 2 GB.
+    """
+    return task.player_mem_mb * len(task.players) + task.judge_mem_mb
+
+
 def _looks_like_ours(path: str) -> bool:
     """Whether a directory under TMP_ROOT was made by a sandbox.
 
-    The marker is the socket or the copied entry: only an evaluation directory
-    has either, and the sandbox is the only thing that creates them. Cheap to
-    check, and it means a shared /tmp cannot cost someone else their data.
+    The marker is the socket or the copied client: only an evaluation
+    directory has either, and the sandbox is the only thing that creates
+    them. Cheap to check, and it means a shared /tmp cannot cost someone else
+    their data.
     """
-    return (os.path.exists(os.path.join(path, "rpc.sock"))
-            or os.path.exists(os.path.join(path, "rpc_client.py")))
+    return (os.path.exists(os.path.join(path, "judge", "rpc.sock"))
+            or os.path.exists(os.path.join(path, "judge", "rpc_client.py")))
 
 
 def _quiet_rmtree(path: str) -> None:

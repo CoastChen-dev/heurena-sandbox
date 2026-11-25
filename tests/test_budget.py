@@ -1,8 +1,11 @@
-"""Admission: two accounts, one answer.
+"""Admission: memory, one answer, and the lock underneath it.
 
-The interesting cases are the ones where the two accounts disagree -- memory
-says yes, slots say no -- and the concurrency case, which is the only place in
-the project with a lock.
+**The slot account is gone.** It counted `maxPlayers` against unisolate's
+32-uid pool; a box id now comes from `boxpool`, which has a thousand of them
+and its own accounting. What is left is the memory account, promising
+`playerMemMb * players + judgeMemMb` per evaluation -- the sum of the limits
+the boxes will actually enforce, not the old single `totalMemoryMb` that was
+doing two jobs 7.8x apart (`最终架构` §3.3).
 """
 
 from __future__ import annotations
@@ -17,87 +20,67 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from heurena_sandbox.budget import Budget              # noqa: E402
 
 
-def budget(total_mb=1000, reserve_mb=0, pool=8) -> Budget:
-    return Budget(total_mb=total_mb, pool_size=pool, reserve_mb=reserve_mb)
+def budget(total_mb=1000, reserve_mb=0) -> Budget:
+    return Budget(total_mb=total_mb, reserve_mb=reserve_mb)
 
 
 class TestAdmission(unittest.TestCase):
     def test_empty_accepts(self):
-        self.assertTrue(budget().can_accept(100, 2))
+        self.assertTrue(budget().can_accept(100))
 
     def test_memory_is_the_limit(self):
         b = budget(total_mb=1000)
-        b.reserve("a", 900, 1)
-        self.assertFalse(b.can_accept(200, 1))
-        self.assertTrue(b.can_accept(100, 1))
-
-    def test_slots_are_the_limit(self):
-        b = budget(total_mb=100_000, pool=4)
-        b.reserve("a", 1, 3)
-        self.assertFalse(b.can_accept(1, 2))    # 3 + 2 > 4
-        self.assertTrue(b.can_accept(1, 1))     # 3 + 1 == 4
-
-    def test_the_smaller_account_wins(self):
-        b = budget(total_mb=1000, pool=2)
-        b.reserve("a", 500, 1)
-        # memory would allow 400 more, slots would not allow 2 more
-        self.assertFalse(b.can_accept(400, 2))
-        self.assertTrue(b.can_accept(400, 1))
+        b.reserve("a", 900)
+        self.assertFalse(b.can_accept(200))
+        self.assertTrue(b.can_accept(100))
 
     def test_reserve_mb_is_subtracted(self):
         b = budget(total_mb=1000, reserve_mb=400)
-        self.assertFalse(b.can_accept(700, 1))
-        self.assertTrue(b.can_accept(600, 1))
+        self.assertFalse(b.can_accept(700))
+        self.assertTrue(b.can_accept(600))
 
     def test_exactly_fitting_is_allowed(self):
-        b = budget(total_mb=1000, pool=2)
-        self.assertTrue(b.can_accept(1000, 2))
+        self.assertTrue(budget(total_mb=1000).can_accept(1000))
 
 
 class TestAccounts(unittest.TestCase):
-    def test_release_frees_both(self):
+    def test_release_frees(self):
         b = budget()
-        b.reserve("a", 500, 2)
-        self.assertFalse(b.can_accept(600, 1))
+        b.reserve("a", 500)
+        self.assertFalse(b.can_accept(600))
         b.release("a")
-        self.assertTrue(b.can_accept(600, 1))
+        self.assertTrue(b.can_accept(600))
 
     def test_release_is_idempotent(self):
         b = budget()
-        b.reserve("a", 500, 2)
+        b.reserve("a", 500)
         b.release("a")
         b.release("a")                          # must not go negative
-        self.assertEqual(b.load(), (0, 0))
+        self.assertEqual(b.load(), 0)
 
     def test_releasing_an_unknown_key_is_harmless(self):
         b = budget()
         b.release("never-reserved")
-        self.assertEqual(b.load(), (0, 0))
+        self.assertEqual(b.load(), 0)
 
     def test_load(self):
         b = budget()
-        b.reserve("a", 100, 2)
-        b.reserve("b", 200, 3)
-        self.assertEqual(b.load(), (300, 5))
+        b.reserve("a", 100)
+        b.reserve("b", 200)
+        self.assertEqual(b.load(), 300)
         self.assertEqual(b.running, 2)
 
 
 class TestWhyNot(unittest.TestCase):
-    def test_names_the_short_account(self):
-        b = budget(total_mb=1000, pool=8)
-        b.reserve("a", 900, 1)
-        msg = b.why_not(200, 1)
+    def test_names_the_numbers(self):
+        b = budget(total_mb=1000)
+        b.reserve("a", 900)
+        msg = b.why_not(200)
         self.assertIn("memory", msg.lower())
         self.assertIn("100", msg)               # how much was free
 
-    def test_names_slots_when_those_are_short(self):
-        b = budget(total_mb=100_000, pool=2)
-        b.reserve("a", 1, 2)
-        msg = b.why_not(1, 1)
-        self.assertIn("slot", msg.lower())
-
     def test_says_fits_when_it_fits(self):
-        self.assertEqual(budget().why_not(1, 1), "fits")
+        self.assertEqual(budget().why_not(1), "fits")
 
 
 class TestConcurrency(unittest.TestCase):
@@ -105,18 +88,17 @@ class TestConcurrency(unittest.TestCase):
         """The only lock in the project. It has to actually hold.
 
         Ten threads each reserve and release repeatedly; the totals must end
-        at zero and must never go negative or exceed what was reserved.
+        at zero and must never go negative.
         """
-        b = budget(total_mb=100_000, pool=1000)
+        b = budget(total_mb=100_000)
         errors = []
 
         def worker(tid):
             try:
                 for i in range(50):
                     key = f"t{tid}-{i}"
-                    b.reserve(key, 10, 1)
-                    used_mb, used_slots = b.load()
-                    if used_mb < 0 or used_slots < 0:
+                    b.reserve(key, 10)
+                    if b.load() < 0:
                         errors.append("negative")
                     b.release(key)
             except Exception as e:              # noqa: BLE001
@@ -129,41 +111,7 @@ class TestConcurrency(unittest.TestCase):
             t.join(30)
 
         self.assertEqual(errors, [])
-        self.assertEqual(b.load(), (0, 0))
-
-    def test_can_accept_never_sees_a_torn_read(self):
-        """A reader concurrent with reservations never sees half a task."""
-        b = budget(total_mb=100_000, pool=1000)
-        stop = threading.Event()
-        bad = []
-
-        def reserver():
-            i = 0
-            while not stop.is_set():
-                b.reserve(f"k{i}", 100, 2)
-                b.release(f"k{i}")
-                i += 1
-
-        def reader():
-            while not stop.is_set():
-                used_mb, used_slots = b.load()
-                # Every reservation is (100, 2), so the pair must stay
-                # proportional. Inconsistent numbers mean a torn read.
-                if used_slots * 50 != used_mb:
-                    bad.append((used_mb, used_slots))
-
-        threads = [threading.Thread(target=reserver),
-                   threading.Thread(target=reserver),
-                   threading.Thread(target=reader)]
-        for t in threads:
-            t.daemon = True
-            t.start()
-        import time
-        time.sleep(0.3)
-        stop.set()
-        for t in threads:
-            t.join(5)
-        self.assertEqual(bad, [])
+        self.assertEqual(b.load(), 0)
 
 
 class TestMemTotal(unittest.TestCase):

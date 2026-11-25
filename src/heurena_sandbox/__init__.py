@@ -7,8 +7,10 @@ good score is.
 
     python -m heurena_sandbox --help
 
-Requires root and Linux with cgroup v2, inside WSL. The judge's players are
-run through unisolate, which must be installed.
+Runs as an ordinary user on Linux with cgroup v2, inside WSL. The only
+privileged component is `isolate` itself (setuid root); the service account
+must be in the `isolate` group. Judging and players all live inside isolate
+boxes -- the driver creates none of its own.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

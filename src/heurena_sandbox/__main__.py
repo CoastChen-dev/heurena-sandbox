@@ -2,40 +2,36 @@
 
 Order matters here more than it looks:
 
-  1. set UNISOLATE_POOL_SIZE   before anything imports unisolate
-  2. parse arguments           so --help works without root
-  3. --show-token and return   a pure file operation, needs no lock
-  4. smoke checks              root, cgroup v2, unisolate importable
-  5. take the lock             one sandbox per machine
-  6. clean up leftovers        only our own two locations
-  7. run                       poll, admit, evaluate, report
+  1. parse arguments           so --help works without a token
+  2. --show-token and return   a pure file operation, needs no lock
+  3. smoke checks              cgroup v2, isolate, tmp root
+  4. take the lock             one sandbox per machine
+  5. clean up leftovers        our own temp tree, and the box id range
+  6. run                       poll, admit, evaluate, report
+
+**No root, and no UNISOLATE_POOL_SIZE.** Both were properties of unisolate: it
+created cgroups (root) and handed out uids from an in-process pool (an
+environment variable read at import time). isolate is setuid and a box id is
+its own uid, so neither exists here -- and their absence is most of the reason
+this process no longer needs to be root.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 
 from . import __version__, config
-
-# --- 1. before any import of unisolate -------------------------------------
-#
-# unisolate.config reads this at import time and never again, so setting it
-# later has no effect -- which looks like "the setting is ignored" rather than
-# "it was read too early". Doing it at the top of the entry point is the only
-# place that is guaranteed to be first.
-
-os.environ.setdefault("UNISOLATE_POOL_SIZE", str(config.POOL_SIZE))
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="heurena-sandbox",
         description="Run evaluation packages and report results to a server. "
-                    "Must run as root, inside WSL, with unisolate installed.",
-        epilog="Two sandboxes cannot share a host: they would hand out the same "
-               "uid to different players.",
+                    "Runs as an ordinary user in the isolate group; isolate "
+                    "itself is the only setuid component.",
+        epilog="One sandbox per host: it holds the whole box id range, so a "
+               "second instance would hand out ids the first is using.",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -72,11 +68,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"token       {args.token_file}")
         print(f"tmp root    {args.tmp_root}")
         print(f"lock        {args.lock_file}")
-        print(f"cgroup root {config.UNISOLATE_CGROUP_ROOT}")
+        print(f"isolate     {config.ISOLATE_BIN}")
+        print(f"box ids     {config.BOX_ID_FIRST}..{config.BOX_ID_LAST}")
         print(f"host        {paths.cli_identity()}")
         return 0
 
-    # --- 3. token: a file operation, no root, no lock ----------------------
+    # --- token: a file operation, no lock ---------------------------------
     from .token import TokenError, load_or_create
 
     try:
@@ -94,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
               "is given", file=sys.stderr)
         return 2
 
-    # --- 4. smoke checks ---------------------------------------------------
+    # --- smoke checks ------------------------------------------------------
     from ._preflight import PreflightError, check
 
     try:
@@ -103,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"heurena-sandbox: {e}", file=sys.stderr)
         return 2
 
-    # --- 5. one sandbox per machine ---------------------------------------
+    # --- one sandbox per machine ------------------------------------------
     from .lock import AlreadyRunning, Lock
 
     single = Lock(args.lock_file)
@@ -116,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"heurena-sandbox: {e}", file=sys.stderr)
         return 2
 
-    # --- 6-7. clean, then run ---------------------------------------------
+    # --- clean, then run ---------------------------------------------------
     from .supervisor import Supervisor
 
     log = _make_log(args.log_level)
