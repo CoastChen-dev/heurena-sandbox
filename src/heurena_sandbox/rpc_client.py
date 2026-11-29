@@ -39,9 +39,11 @@ OP_WRITE = "write"
 OP_READ_LINE = "read_line"
 OP_WAIT = "wait"
 OP_KILL = "kill"
+OP_CLOSE_STDIN = "close_stdin"
 OP_FINISH = "finish"
 
-ALL_OPS = (OP_SPAWN, OP_WRITE, OP_READ_LINE, OP_WAIT, OP_KILL, OP_FINISH)
+ALL_OPS = (OP_SPAWN, OP_WRITE, OP_READ_LINE, OP_WAIT, OP_KILL,
+           OP_CLOSE_STDIN, OP_FINISH)
 
 #: Error kinds the sandbox can report. Closed set: the judge branches on these.
 ERR_BAD_REQUEST = "bad_request"
@@ -317,6 +319,26 @@ class Player:
         self._ended = True
         return reply
 
+    def close_stdin(self) -> None:
+        """Tell the player its input is complete.
+
+        After this the player sees end-of-stream on stdin. A batch program that
+        reads to EOF then prints runs to completion, instead of blocking until
+        the wall clock kills it.
+
+        Safe after the player has ended, and safe to call twice -- the same
+        tolerance `kill` has, and for the same reason: a judge that is unwinding
+        an evaluation should not have to track whether it already asked.
+        """
+        if self._ended:
+            return
+        try:
+            self._box._call({"op": OP_CLOSE_STDIN, "player": self.name})
+        except SandboxError:
+            # A player that has already exited has no stdin to close, and that is
+            # not a failure of the evaluation. `kill` swallows the same way.
+            pass
+
     def kill(self) -> None:
         """End the player now. Safe to call after it has already ended."""
         try:
@@ -345,7 +367,7 @@ def _violation_kind(err: SandboxError) -> str:
 __all__ = [
     "Sandbox", "Player", "Violation", "SandboxError", "CompileFailed",
     "ENV_SOCKET", "OP_SPAWN", "OP_WRITE", "OP_READ_LINE", "OP_WAIT",
-    "OP_KILL", "OP_FINISH", "ALL_OPS",
+    "OP_KILL", "OP_CLOSE_STDIN", "OP_FINISH", "ALL_OPS",
     "ERR_BAD_REQUEST", "ERR_SPAWN_FAILED", "ERR_COMPILE_FAILED",
     "ERR_CHILD_GONE", "ERR_PROTOCOL_ERROR",
     "REASON_TOO_MANY_PLAYERS", "REASON_LEGACY_SPAWN", "REASON_SETUP_FAILED",

@@ -258,6 +258,80 @@ class TestWriteWaitKill(_Harness):
         return box.spawn("black")
 
 
+class TestCloseStdin(_Harness):
+    """The op a batch program needs: "that was all the input".
+
+    Tested here at the wire level only -- no real player, so this proves the
+    two sides agree on the request and on the client's tolerance, not that a
+    real process sees EOF. That is test_e2e.py's job, and it needs root.
+    """
+
+    def test_the_request_names_the_op_and_the_player(self):
+        box = self.client()
+        player = self._spawn(box)
+        player.close_stdin()
+        call = [c for c in self.ev.calls
+                if c.get("op") == rpc_client.OP_CLOSE_STDIN][-1]
+        self.assertEqual(call["player"], "black")
+        # Nothing else: there is no payload, and no flag to get wrong.
+        self.assertEqual(set(call), {"id", "op", "player"})
+        box.close()
+
+    def test_after_close_a_read_is_end_of_stream(self):
+        """The judge's view of the sequence: close, then read -> None."""
+        box = self.client()
+        player = self._spawn(box)
+        player.close_stdin()
+        self.ev.replies[rpc_client.OP_READ_LINE] = {"line": "", "eof": True}
+        self.assertIsNone(player.read_line(max_bytes=1024))
+        box.close()
+
+    def test_closing_twice_is_not_an_error(self):
+        box = self.client()
+        player = self._spawn(box)
+        player.close_stdin()
+        player.close_stdin()        # must not raise
+        closes = [c for c in self.ev.calls
+                  if c.get("op") == rpc_client.OP_CLOSE_STDIN]
+        self.assertEqual(len(closes), 2,
+                         "the client sends both; the handler is what is "
+                         "idempotent, and `PlayerRun.close_stdin` accepts it")
+        box.close()
+
+    def test_a_player_that_already_ended_is_tolerated(self):
+        """A closed stdin on a dead player is not a failed evaluation.
+
+        The client swallows it exactly as `kill` does: a judge unwinding must
+        not have to know whether the player is still there.
+        """
+        box = self.client()
+        player = self._spawn(box)
+        self.ev.errors[rpc_client.OP_CLOSE_STDIN] = {
+            "error": {"kind": rpc_client.ERR_CHILD_GONE, "message": "gone"}}
+        player.close_stdin()        # must not raise
+        box.close()
+
+    def test_after_the_client_saw_the_end_it_does_not_send(self):
+        """`_ended` short-circuits, the same way `kill` relies on it.
+
+        Sending an op to a player the client already knows is gone would cost
+        a round trip to learn what it already knows.
+        """
+        box = self.client()
+        player = self._spawn(box)
+        self.ev.replies[rpc_client.OP_READ_LINE] = {"line": "", "eof": True}
+        self.assertIsNone(player.read_line(max_bytes=64))
+        player.close_stdin()
+        closes = [c for c in self.ev.calls
+                  if c.get("op") == rpc_client.OP_CLOSE_STDIN]
+        self.assertEqual(closes, [])
+        box.close()
+
+    def _spawn(self, box):
+        self.ev.replies[rpc_client.OP_SPAWN] = {"player": "black"}
+        return box.spawn("black")
+
+
 class TestFinish(_Harness):
     def test_the_outcome_arrives(self):
         box = self.client()

@@ -1,7 +1,7 @@
-"""The six things a judge can ask for, and how each one is answered.
+"""The seven things a judge can ask for, and how each one is answered.
 
 The vocabulary is unchanged (`协议设计.md` §7): `spawn`, `write`, `read_line`,
-`wait`, `kill`, `finish`. What `spawn` *means* changed
+`wait`, `kill`, `close_stdin`, `finish`. What `spawn` *means* changed
 (`docs/契约-work载荷与judge接口.md` §2): it takes a side's name and nothing
 else, and the driver decides the source, the language, the command and the
 limits from the `/work` payload.
@@ -114,7 +114,7 @@ def _describe(exc: BaseException) -> str:
 
 
 class Handlers:
-    """Binds the six operations to one evaluation's state.
+    """Binds the seven operations to one evaluation's state.
 
     Owns `_handles` -- the running players, by name -- and `_pending`, the
     unread bytes for any player mid-line. Both are per-evaluation state that
@@ -162,6 +162,7 @@ class Handlers:
             rpc_client.OP_READ_LINE: self.read_line,
             rpc_client.OP_WAIT: self.wait,
             rpc_client.OP_KILL: self.kill,
+            rpc_client.OP_CLOSE_STDIN: self.close_stdin,
             rpc_client.OP_FINISH: self.finish,
         }
 
@@ -404,6 +405,22 @@ class Handlers:
             handle.kill()
         except Exception:                       # noqa: BLE001
             pass                                # killing a dead player is fine
+        return {}, False
+
+    def close_stdin(self, request: dict) -> tuple[dict, bool]:
+        """Tell the player there is no more input.
+
+        The one thing a batch-style program needs that `write` cannot express: an
+        AHC submission reads stdin to end-of-stream and then prints its answer.
+        Without this the judge has no way to say "that was all", and the player
+        blocks until the wall clock kills it -- which reads as a timeout, not as
+        a program that was never told to stop waiting.
+
+        Safe on a player that has already ended, and safe to call twice:
+        `PlayerRun.close_stdin` is both, because `wait()` calls it on every path.
+        """
+        handle, _ = self._handle(request)
+        handle.close_stdin()
         return {}, False
 
     def finish(self, request: dict) -> tuple[dict, bool]:
