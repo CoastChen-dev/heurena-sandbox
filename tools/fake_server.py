@@ -62,6 +62,44 @@ def _fixture_files(*names: str) -> dict[str, str]:
     return files
 
 
+#: Fallback player source, for the scenarios whose judge never spawns anyone
+#: (or spawns only to watch it fail). The two scenarios that play a real game
+#: supply the fixture players instead -- see `_players`.
+_PLAYER_SOURCE = {
+    "a": "import sys\nfor line in sys.stdin:\n    print('1 1', flush=True)\n",
+    "b": "import sys\nfor line in sys.stdin:\n    print('1 2', flush=True)\n",
+}
+
+#: A player that writes half a line and stops. `player-violation` is exactly
+#: the case where the judge's `read_line` must notice that.
+_VIOLATING_PLAYER = (
+    "import sys, time\n"
+    "sys.stdout.write('partial')\n"
+    "sys.stdout.flush()\n"
+    "time.sleep(0.2)\n"
+)
+
+
+def _players(name: str, sides: str = "ab") -> dict:
+    """The dispatch's per-side source (contract §1.3).
+
+    `spawn(side)` takes only a name now, so the source arrives here or not at
+    all. `happy` uses the real fixture players because the fixture judge plays
+    them against each other; everything else just needs something that starts.
+    """
+    if name == "happy":
+        source = _fixture_files("player_black.py", "player_white.py")
+        pair = {"a": source["player_black.py"], "b": source["player_white.py"]}
+    elif name == "player-violation":
+        pair = {"a": _VIOLATING_PLAYER, "b": _PLAYER_SOURCE["b"]}
+    else:
+        pair = _PLAYER_SOURCE
+
+    return {side: {"source": pair[side], "language": "python",
+                   "modelRef": None, "resources": []}
+            for side in sides}
+
+
 def _package(name: str) -> dict[str, str]:
     """The files for a scenario.
 
@@ -70,7 +108,10 @@ def _package(name: str) -> dict[str, str]:
     failure path, the fixture one proves the whole pipeline.
     """
     if name == "happy":
-        return _fixture_files("judge.py", "player_black.py", "player_white.py")
+        # Judge only. The players are source on the dispatch now, not files in
+        # the pack -- a pack that still shipped them would be copying them into
+        # every evaluation directory for nothing.
+        return _fixture_files("judge.py")
 
     if name == "crash":
         return {"judge.py":
@@ -118,17 +159,20 @@ def _package(name: str) -> dict[str, str]:
                 "time.sleep(0.5)\n"}
 
     if name == "too-many-players":
+        # Three `spawn` calls against a dispatch that allows two. The third
+        # has to be refused by the driver, not by this script -- the point is
+        # that `maxPlayers` is enforced where the boxes are.
         return {"judge.py":
                 "#!/usr/bin/env python3\n"
                 "from rpc_client import Sandbox, SandboxError\n"
-                "limits = {'wallMs': 3000, 'cpuMs': 2000, 'memMb': 32, 'procLimit': 4}\n"
                 "box = Sandbox()\n"
-                "a = box.spawn(name='a', files={'m.py': ''}, command=['python3'], limits=limits)\n"
-                "b = box.spawn(name='b', files={'m.py': ''}, command=['python3'], limits=limits)\n"
+                "box.spawn('a')\n"
+                "box.spawn('b')\n"
                 "try:\n"
-                "    box.spawn(name='c', files={'m.py': ''}, command=['python3'], limits=limits)\n"
+                "    box.spawn('c')\n"
                 "except SandboxError as e:\n"
-                "    box.finish({'result': 'refused', 'reason': e.reason})\n"
+                "    box.finish({'result': 'refused', 'reason': getattr(e, 'reason', '')"
+                " or str(e)})\n"
                 "else:\n"
                 "    box.finish({'result': 'should_not_happen'})\n"}
 
@@ -136,13 +180,8 @@ def _package(name: str) -> dict[str, str]:
         return {"judge.py":
                 "#!/usr/bin/env python3\n"
                 "from rpc_client import Sandbox, Violation\n"
-                "limits = {'wallMs': 4000, 'cpuMs': 3000, 'memMb': 32, 'procLimit': 4}\n"
                 "box = Sandbox()\n"
-                "p = box.spawn(name='x',\n"
-                "              files={'m.py': 'import sys\\n"
-                "sys.stdout.write(\"partial\")\\n"
-                "sys.stdout.flush()\\n'},\n"
-                "              command=['python3', '-u', '-I', 'm.py'], limits=limits)\n"
+                "p = box.spawn('a')\n"
                 "p.write('go\\n')\n"
                 "try:\n"
                 "    p.read_line(max_bytes=1024)\n"
@@ -153,6 +192,20 @@ def _package(name: str) -> dict[str, str]:
 
     raise SystemExit(f"unknown scenario {name!r}")
 
+
+#: How many players each scenario's dispatch allows. `maxPlayers` is validated
+#: against the dispatch, so a scenario that wants a third `spawn` refused must
+#: still declare room for the two it makes first.
+PLAYER_COUNT = {
+    "happy": 2,
+    "crash": 1,
+    "wall": 1,
+    "no-finish": 1,
+    "bad-json": 1,
+    "bad-utf8": 1,
+    "too-many-players": 2,
+    "player-violation": 1,
+}
 
 SCENARIOS = {
     "happy":            dict(wall_ms=20000, mem_mb=512, max_players=2),
@@ -180,14 +233,42 @@ class Task:
         self.wall_ms = spec["wall_ms"]
         self.mem_mb = spec["mem_mb"]
         self.max_players = spec["max_players"]
+        self.sides = "ab"[:PLAYER_COUNT[name]]
+        #: The evaluation's outer clock, which is what the server's key window
+        #: is measured against. Kept on the task so `do_POST` reads the same
+        #: number the dispatch carried.
+        self.evaluation_wall_ms = 2 * max(self.wall_ms, 2000) + 30000
 
     def envelope(self) -> dict:
+        """The `/work` payload, in the shape `validate` accepts (contract §1.1).
+
+        It used to carry `files`/`entry`/`killLimits` at the top level, and
+        every scenario failed with "judge is missing or not an object" from the
+        day `validate` was rewritten to the per-side shape. Nothing caught it
+        because this harness is run by hand, not by `unittest discover` --
+        which is the reason `run_scenarios.sh` is in the README's test list.
+        """
         return {
             "evaluationId": self.evaluation_id,
             "key": self.key,
-            "files": self.files,
-            "entry": self.entry,
-            "killLimits": {"wallMs": self.wall_ms, "memMb": self.mem_mb},
+            "judge": {"entry": self.entry, "files": self.files},
+            "players": _players(self.name, self.sides),
+            "limits": {
+                "cpuMs": 2000,
+                # `cpuMs <= wallMs` is validated (contract §1.2): a process
+                # cannot use more CPU than elapsed time, so the `wall` scenario
+                # -- whose whole point is a 1.5 s clock -- would be rejected at
+                # validation instead of reaching the clock it is testing.
+                "wallMs": max(self.wall_ms, 2000),
+                "playerMemMb": 256,
+                "procLimit": 4,
+            },
+            "judgeMemMb": 64,
+            # Must be greater than 2 x limits.wallMs (contract §1.2), or a
+            # hung player is killed by the outer clock before its own limit
+            # can name it -- and every `wall` scenario would report the wrong
+            # reason.
+            "evaluationWallMs": self.evaluation_wall_ms,
             "maxPlayers": self.max_players,
         }
 
@@ -277,9 +358,14 @@ def make_handler(state: State):
                 return self._send(409, None)
 
             # A result older than the key's window is refused. The window is
-            # the task's wall clock plus a grace period -- the round trip has
-            # to fit, and without the grace every wall_killed is discarded.
-            window = task.wall_ms / 1000.0 + state.grace_s
+            # the **evaluation's** clock, not a player's: a whole evaluation
+            # legitimately runs for `evaluationWallMs` (players get `wallMs`
+            # each, and the judge's overhead is on top). Measuring against
+            # `wallMs` made the `wall` scenario -- whose player clock is short
+            # and whose evaluation clock is not -- arrive a few seconds late
+            # and get 409'd, which looked like a sandbox bug and was a
+            # harness bug.
+            window = task.evaluation_wall_ms / 1000.0 + state.grace_s
             if time.time() - dispatched_at > window:
                 with state.lock:
                     state.expired.append(body)

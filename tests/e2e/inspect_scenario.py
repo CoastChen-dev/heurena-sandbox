@@ -30,13 +30,20 @@ import acceptance_isolate as acc       # noqa: E402
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pack-root",
-                        default="/mnt/d/Fatalis/Projects/Heurena/server/problems")
+                        default=os.environ.get("HEURENA_PACK_ROOT", ""))
     parser.add_argument("--scratch-root", default="/tmp/heurena-inspect")
     parser.add_argument("--pack", default="gomoku")
     parser.add_argument("--case", default="player-crashes")
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
+
+    if not args.pack_root:
+        print("--pack-root (or HEURENA_PACK_ROOT) is required: these cases read "
+              "real problem packs from the Heurena server repository, which is "
+              "a separate project. Point it at that repo's server/problems.",
+              file=sys.stderr)
+        return 2
 
     scratch = os.path.join(args.scratch_root, f"run-{os.getpid()}")
     os.makedirs(scratch, mode=0o700, exist_ok=True)

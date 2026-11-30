@@ -14,7 +14,7 @@ component.
 
 ## Status
 
-**Implemented and tested.** 149 unit tests, 19 attacker-shaped cases, and a
+**Implemented and tested.** 209 unit tests, 19 attacker-shaped cases, and a
 scenario harness that drives a real HTTP server end to end. Every claim below
 was measured against the real kernel -- evaluation cgroups with a judge and
 two players, budget overflow, teardown in one write.
@@ -27,7 +27,6 @@ platform-side decisions; this repo holds the execution-layer ones.
 |---|---|
 | Design | [`docs/协议设计.md`](docs/协议设计.md), [`docs/架构设计.md`](docs/架构设计.md) |
 | What was measured | [`docs/测试报告.md`](docs/测试报告.md) — scenarios, attacks, and what is *not* covered |
-| Decisions | [`../docs/决议台账.md`](../docs/决议台账.md) §一 (S1–S81) |
 | Working rules | [`CLAUDE.md`](CLAUDE.md) |
 
 ---
@@ -100,30 +99,31 @@ leak as a leak.
 Three suites, in increasing order of how much they prove.
 
 ```bash
-sudo python3 -m unittest discover -s tests     # 149 tests, 17 s
+sudo python3 -m unittest discover -s tests     # 209 tests, 18 s
 sudo bash tools/run_scenarios.sh --all         # 8 scenarios through real HTTP
-sudo python3 tests/e2e/run_e2e.py              # 7 cases on the real gomoku pack
-sudo python3 tools/attack_suite.py             # 19 attacker-shaped cases
-sudo python3 tools/limit_probe.py              # what pids.max actually bounds
+sudo python3 tools/play_one_game.py            # one real game, printed turn by turn
+sudo python3 tests/e2e/acceptance_isolate.py   # the isolate acceptance cases
+sudo python3 tools/attack_suite.py             # 19 attacker-shaped cases (needs unisolate)
 ```
 
-`tests/e2e/` runs the platform's real problem pack (judge, renju rules,
-players, cgroups) and asserts the **verdict the judge produced**, not just
-that a result arrived. One of its cases reproduces the 2026-11-23 outage: the
-server is down, the sandbox backs off, and the game becomes claimable 4 s into
-a hold — between the old 3 s retry window and the 5 s hold. On the pre-fix
-code that case times out with no result; with the fix it finishes in about
-20 s.
+`run_scenarios.sh --installed` runs `/usr/local/bin/heurena-sandbox` instead of
+the source tree, which is the only check that `./install.sh` actually
+installed what you think it did.
 
-The standard is [`unisolate`](../unisolate/)'s: run against the real kernel,
-do not mock what the kernel is supposed to guarantee.
+**Two of those need more than this repo.**
+
+- `tools/attack_suite.py` and `tools/limit_probe.py` still import the retired
+  `unisolate` package. They are kept for the case list; on a machine without
+  it they fail at import. (`tests/e2e/run_e2e.py` is in the same state, for a
+  different reason -- it speaks the pre-isolate payload -- and is retired.)
+- `tests/e2e/acceptance_*.py` read a problem pack from the `Heurena` server
+  repository. Point `--pack` at one, or the default path will not exist.
+
+Everything else runs on a bare machine with Python 3.10+, isolate, and a
+checkout.
 
 [`docs/测试报告.md`](docs/测试报告.md) records what each case observed and --
 more usefully -- what is still not covered.
-
-`run_scenarios.sh --installed` runs `/usr/local/bin/heurena-sandbox` instead
-of the source tree. It imports a different copy of the code, so it is the only
-check that the installed command works.
 
 ## Files
 

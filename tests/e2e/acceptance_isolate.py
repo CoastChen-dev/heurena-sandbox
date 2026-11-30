@@ -447,7 +447,7 @@ class SandboxProcess:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pack-root",
-                        default="/mnt/d/Fatalis/Projects/Heurena/server/problems")
+                        default=os.environ.get("HEURENA_PACK_ROOT", ""))
     parser.add_argument("--scratch-root", default="/tmp/heurena-acceptance",
                         help="native filesystem, never /mnt")
     parser.add_argument("--only", default="")
@@ -456,6 +456,13 @@ def main() -> int:
     parser.add_argument("--json-out", default="")
     parser.add_argument("--keep-scratch", action="store_true")
     args = parser.parse_args()
+
+    if not args.pack_root:
+        print("--pack-root (or HEURENA_PACK_ROOT) is required: these cases read "
+              "real problem packs from the Heurena server repository, which is "
+              "a separate project. Point it at that repo's server/problems.",
+              file=sys.stderr)
+        return 2
 
     scratch = os.path.join(args.scratch_root, f"run-{os.getpid()}")
     os.makedirs(scratch, mode=0o700, exist_ok=True)

@@ -4,10 +4,10 @@
 
 它**不认识**题目、规则、胜负、积分。它认识的是：代码、限额、进程、管道、资源。
 
-独立子项目，与 `unisolate/` 平级。unisolate 管一个 child 的笼子；
- heurena-sandbox 管一次评测的全过程。它**只调 unisolate，不复制它**。
+独立子项目。它调 **IOI isolate** 管每个进程的笼子，自己管一次评测的全过程；
+两者之间只通过 `isolate` 的命令行和 cgroup 交互，它**不复制 isolate**。
 
-当前状态：**实现完成，143 个测试全绿，攻击套件 19/19**。
+当前状态：**实现完成，209 个测试全绿，假 Server 八场景全过，攻击套件 19/19**。
 
 ---
 
@@ -16,21 +16,27 @@
 全部来自实测（`docs/unisolate-缺陷反馈.md` 与开工前复核）。**违反任何一条
 都会让设计失效**——不是风格问题。
 
+> **第 12、13 两条是 unisolate 时代的**，随 unisolate 一起退役（2026-11-25
+> 驱动改为直接调 isolate）。留在这里是因为「四个限额必须全部给出，不许写
+> 不限」这条结论仍然成立——只是现在由 `isolate` 的 `--cg` 和
+> `validate._positive_int` 保证，不再靠 `UNISOLATE_POOL_SIZE`。读的时候把
+> 它们当成历史理由，不是待办。
+
 | # | 铁律 | 为什么 |
 |---|---|---|
 | 1 | **不监听任何端口** | Sandbox 在 WSL 里，没有对外地址。协议方向反了，整个设计不成立 |
 | 2 | **Judge 放 `EV/judge/`，不能放 `EV/`** | `EV` 开了控制器，`subtree_control` 非空的 cgroup 拒收进程（`EBUSY`） |
-| 3 | **预算用 `cgroup.set_budget()`** | 只写 `memory.max`，child 靠换页逃逸，永不触发 OOM（实测 96 MB 里摸到 300 MB） |
+| 3 | **预算写 `memory.max` + `memory.swap.max=0`** | 只写 `memory.max`，进程靠换页逃逸，永不触发 OOM（实测 96 MB 里摸到 300 MB） |
 | 4 | **评测组写 `memory.oom.group=1`** | 否则内核挑一个牺牲者，可能杀错人 → rating 被内存事故污染 |
 | 5 | **判定顺序：墙钟 → `oom_group_kill` → finish → Judge 死因** | 整组 OOM 时幸存 Player 也被报 `mem_exceeded`，顺序反了会误归因 |
-| 6 | **Sandbox 自己起 watchdog 守沙箱根** | unisolate 的按 parent 保护，粒度对不上；崩了之后 Judge 无人管 |
-| 7 | **启动时 `remove_tree(<沙箱根>)`** | unisolate 的 `sweep_orphans` 只管 `child-*` / `host-*`，不管 `<key>` |
+| 6 | **Sandbox 自己起 watchdog 守沙箱根** | isolate 只保护它自己起的进程树，砂箱根下的残留还得自己扫 |
+| 7 | **启动时 `remove_tree(<沙箱根>)`** | 上一次崩溃留下的评测目录没人清，下一次会踩进去 |
 | 8 | **入口校验 `key` 和文件名** | 不可信输入直接进路径；`evaluationId` 只做标签，但也要校验 |
-| 9 | **`killLimits.memMb` 原样写，不乘余量** | 与 Server 的语义一致 |
+| 9 | **限额原样写，不乘余量** | 与 Server 的语义一致 |
 | 10 | **不做分配审计** | 越权。Judge 的分配是 Judge 的事 |
 | 11 | **`outcome` ≤ 1 MB，只校验 JSON 合法性，不解析语义** | 越权；黑箱（S2） |
-| 12 | **`UNISOLATE_POOL_SIZE` 在 `import unisolate` 之前设** | `unisolate.config` 在 import 时读它，之后改无效 |
-| 13 | **`spawn.limits` 四个字段全部必填，不许「不限」** | unisolate 把 `cpuMs`/`procLimit` 设为可选，但「不限」的后果实测不成立：无 PID 命名空间，fork 直接占宿主 PID 表 |
+| 12 | ~~`UNISOLATE_POOL_SIZE` 要在 `import unisolate` 之前设~~ | **已退役**。现在由 `isolate --box-id` 的池子管，见 `boxpool.py` |
+| 13 | **四个限额全部必填，不许「不限」** | 「不限」的后果实测不成立：无 PID 命名空间，fork 直接占宿主 PID 表。现在由 `validate._positive_int` 强制 |
 
 依据见 §指针。
 
@@ -49,17 +55,13 @@
 | `docs/交接.md` | 历史记录：这个项目是怎么一步步建起来的，不是待办 |
 | `docs/测试报告.md` | **跑出来的结果**：假 Server 八场景 + 攻击套件十九用例，含发现的两个 bug 与实测证据 |
 | `docs/unisolate-缺陷反馈.md` | unisolate 两个实测缺陷（已修）。**为什么这些形状是这样**，不是待办 |
-| `../docs/决议台账.md` §一 | S1–S81。执行层的决策，标注了哪些是「外部契约」 |
 
-依赖的外部文档：
+**这份仓库是从 `heurena-execution` 单独切出来的**，所以文档里提到的
+`../docs/决议台账.md`（S1–S81）和 `../unisolate/` 都不在这个仓库里 —— 它们是
+构建这个项目时的上游材料，链接留在原地作为出处，点开是 404。
 
-| 文件 | 为什么 |
-|---|---|
-| `../unisolate/README.md` | `spawn` / `Handle` / `Facts` / `set_budget` 的确切签名 |
-| `../unisolate/CLAUDE.md` | 铁律你不必遵守，但必须知道它怎么工作 |
-
-⚠️ **不要读** `../unisolate/src/` 的实现细节，除非你遇到接口问题。
-它是一个已完成、已测试（211 单测 + 38 e2e + 61 验收）的黑箱。
+`unisolate` 已经退役（2026-11-25，驱动改为直接调 isolate），只在这份文档的
+历史和 `tools/attack_suite.py`、`tools/limit_probe.py` 里还留着名字。
 
 ### 代码
 
@@ -109,15 +111,16 @@
 | 8 | 预算与并发 | ✅ |
 | 9 | 端到端：五子棋 Judge + 两个假 Player | ✅ |
 
-**143 个测试全绿**（130 个不需要 root，13 个端到端需要）。
+**209 个测试全绿**（不需要 root；端到端与攻击套件另算）。
 
-另有 `tools/` 下两个不属单测的验收工具，都要 root：
+另有 `tools/` 下几个不属单测的验收工具，都要 root：
 
 | 工具 | 跑什么 | 现在 |
 |---|---|---|
 | `run_scenarios.sh` + `fake_server.py` | 真 HTTP 端点 + 八个场景 | 八个都符合预期 |
-| `attack_suite.py` | 19 个攻击者形状的用例（Player 越权 / Judge 失误） | 19/19 |
-| `limit_probe.py` | 横扫 `procLimit` 五个值，验证 `pids.max` 数线程/进程 | 10/10 行三个读数一致 |
+| `play_one_game.py` | 真 Judge + 两个真 Player，逐手打印 | 通过 |
+| `attack_suite.py` | 19 个攻击者形状的用例（Player 越权 / Judge 失误） | 19/19，**需要 unisolate** |
+| `limit_probe.py` | 横扫 `procLimit` 五个值，验证 `pids.max` 数线程/进程 | 10/10 行三个读数一致，**需要 unisolate** |
 | `stress_probe.py` | 并发重叠 / 准入拒绝 / 409 不重试 / 48 次无泄漏 | 4/4 |
 
 ### 协作纪律
@@ -131,15 +134,13 @@
 
 ```bash
 # 单元测试（跑源码树，不需要安装）
-wsl -d Ubuntu-24.04 --user root -- bash -c \
-  'cd /mnt/d/Fatalis/Projects/heurena-execution/heurena-sandbox && python3 -m unittest discover -s tests -v'
+python3 -m unittest discover -s tests -v
 
 # 安装（改完 src/ 就要重跑）
-wsl -d Ubuntu-24.04 --user root -- bash -c \
-  'cd /mnt/d/Fatalis/Projects/heurena-execution/heurena-sandbox && ./install.sh'
+sudo ./install.sh
 
 # 跑起来（任意目录）
-wsl -d Ubuntu-24.04 --user root -- heurena-sandbox --help
+heurena-sandbox --help
 ```
 
 **两种启动方式跑的是不同的代码**，这是最容易搞错的一处：
