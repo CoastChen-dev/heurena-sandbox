@@ -31,6 +31,33 @@ platform-side decisions; this repo holds the execution-layer ones.
 
 ---
 
+## Quick start
+
+You need Linux with cgroup v2 (WSL2 counts), IOI **isolate** >= 2.6 with
+`isolate.service` running, and Python 3.10+. No root for the service itself —
+the account must be in the `isolate` group; isolate is setuid root and is the
+only privileged component.
+
+```bash
+sudo ./install.sh                     # copies the package + the command
+sudo python3 -m unittest discover -s tests   # 209 tests, ~18 s
+sudo bash tools/run_scenarios.sh --all       # 8 scenarios, real HTTP, real boxes
+heurena-sandbox --show-token          # paste into the server's whitelist
+heurena-sandbox --server-url http://<server>:8081
+```
+
+The sandbox calls out and never listens, so nothing needs to be opened toward
+it. The device token is generated on first start at `/etc/heurena/sandbox.token`
+(mode 0600) — treat a leak as a leak. `install.sh` is idempotent; rerun it
+after editing `src/`.
+
+Three tools do **not** run on a fresh clone, and are kept as a record rather
+than a to-do: `tools/attack_suite.py` and `tools/limit_probe.py` still import
+the retired `unisolate` package, and `tests/e2e/acceptance_*.py` read problem
+packs from the Heurena server repository (`--pack-root` / `HEURENA_PACK_ROOT`).
+
+---
+
 ## What it does
 
 ```
@@ -148,3 +175,14 @@ more usefully -- what is still not covered.
 Listening on a port · remote kill · heartbeats · parsing what an outcome
 means · knowing the game · managing WSL · owning player processes ·
 capping total output.
+
+## About this repository
+
+The sandbox was built inside a larger repository (`heurena-execution`) that
+also held the platform's design decisions and an earlier isolation library.
+This repository is the sandbox alone, extracted with its history, so it can be
+read and deployed on its own.
+
+Some links in the older docs still point at `../docs/决议台账.md` and
+`../unisolate/`. They are the upstream material the design came from, left in
+place as references rather than rewritten.

@@ -1,0 +1,27 @@
+# Line endings, stated once so the two Git installations agree.
+#
+# This project is edited from Windows (core.autocrlf=true) and run from WSL.
+# Without this file, Windows checks out CRLF, WSL's Git sees that as a diff
+# against the LF blobs in the index, and reports every line of the repository
+# as modified. Committing from WSL in that state would rewrite every line
+# ending in the history.
+#
+# `eol=lf` in the working tree keeps both environments looking at the same
+# bytes.
+* text=auto eol=lf
+
+
+# Shell scripts are executed directly. A CRLF shebang line makes the kernel
+# fail to find the interpreter, and the error message ("no such file or
+# directory") points at a file that plainly exists.
+*.sh      text eol=lf
+install.sh text eol=lf
+
+# The command has no extension, so the pattern above misses it.
+bin/heurena-sandbox text eol=lf
+
+# Binary or by-design byte-exact content: never touch these.
+*.png     binary
+*.jpg     binary
+*.gif     binary
+*.ico     binary
