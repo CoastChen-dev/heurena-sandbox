@@ -14,7 +14,7 @@ component.
 
 ## Status
 
-**Implemented and tested.** 209 unit tests, 19 attacker-shaped cases, and a
+**Implemented and tested.** 221 unit tests, 19 attacker-shaped cases, and a
 scenario harness that drives a real HTTP server end to end. Every claim below
 was measured against the real kernel -- evaluation cgroups with a judge and
 two players, budget overflow, teardown in one write.
@@ -40,7 +40,7 @@ only privileged component.
 
 ```bash
 sudo ./install.sh                     # copies the package + the command
-sudo python3 -m unittest discover -s tests   # 209 tests, ~18 s
+sudo python3 -m unittest discover -s tests   # 221 tests, ~18 s
 sudo bash tools/run_scenarios.sh --all       # 8 scenarios, real HTTP, real boxes
 heurena-sandbox --show-token          # paste into the server's whitelist
 heurena-sandbox --server-url http://<server>:8081
@@ -126,7 +126,7 @@ leak as a leak.
 Three suites, in increasing order of how much they prove.
 
 ```bash
-sudo python3 -m unittest discover -s tests     # 209 tests, 18 s
+sudo python3 -m unittest discover -s tests     # 221 tests, 18 s
 sudo bash tools/run_scenarios.sh --all         # 8 scenarios through real HTTP
 sudo python3 tools/play_one_game.py            # one real game, printed turn by turn
 sudo python3 tests/e2e/acceptance_isolate.py   # the isolate acceptance cases

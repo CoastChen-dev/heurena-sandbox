@@ -113,6 +113,18 @@ def _describe(exc: BaseException) -> str:
     return text if len(text) <= 400 else text[:397] + "..."
 
 
+def _line_too_long(max_bytes: int) -> Reply:
+    """The refusal both over-limit paths raise.
+
+    One wording, two call sites. `rpc_client._violation_kind` recovers
+    `line_too_long` from this message by substring, so the text is part of the
+    contract -- a judge's `except Violation` branches on the kind, not this
+    string -- not something to reword when the code moves.
+    """
+    return Reply(rpc_client.ERR_PROTOCOL_ERROR,
+                 f"line exceeds {max_bytes} bytes (line_too_long)")
+
+
 class Handlers:
     """Binds the seven operations to one evaluation's state.
 
@@ -351,7 +363,10 @@ class Handlers:
         brings its own client cannot bypass it (S62). Accumulation stops the
         moment the limit is passed, not after the line is finished: encoding a
         finished line costs up to six times its size, and paying that before
-        discovering it is too long is the wrong order.
+        discovering it is too long is the wrong order. The byte count is
+        tested before the line is sliced out, so an over-long line costs no
+        copy either -- the peak stays at `maxBytes` plus the one chunk that
+        crossed it.
 
         Four outcomes, all ordinary:
 
@@ -359,6 +374,22 @@ class Handlers:
           end of stream, empty  -> {"line": "", "eof": true}
           too long              -> protocol_error
           bad UTF-8 / truncated -> protocol_error, naming which
+
+        A line ends at the LF, and only the LF. A carriage return before it
+        is part of the line -- `"ab\\r\\n"` comes back as `"ab\\r"` -- and so
+        counts toward `maxBytes`. The protocol does not define CRLF, so this
+        is an implementation choice, not a rule taken from `协议设计.md`.
+
+        A `line_too_long` empties everything buffered for that player, on
+        both paths -- the line already carrying an LF and the one cut off at
+        the limit. `Violation` does not end the evaluation and a judge may
+        keep reading (Judge怎么写 §5.2), so the two paths must leave the same
+        buffer state. The limit path has no choice: there is no LF to
+        resynchronise to, and keeping the bytes would only re-raise on the
+        next call. The LF path clears the same way so the states match. Bytes
+        the player has not produced yet are not read here, so a later
+        `read_line` gets whatever comes next -- on the limit path that
+        includes the rest of the over-long line still sitting in the pipe.
         """
         handle, name = self._handle(request)
         max_bytes = request.get("maxBytes")
@@ -371,17 +402,16 @@ class Handlers:
         while True:
             newline = pending.find(b"\n")
             if newline >= 0:
+                if newline > max_bytes:
+                    del pending[:]
+                    raise _line_too_long(max_bytes)
                 raw = bytes(pending[:newline])
                 del pending[:newline + 1]
-                if len(raw) > max_bytes:
-                    raise Reply(rpc_client.ERR_PROTOCOL_ERROR,
-                                f"line exceeds {max_bytes} bytes (line_too_long)")
                 return self._decode_line(name, raw), False
 
             if len(pending) > max_bytes:
                 del pending[:]
-                raise Reply(rpc_client.ERR_PROTOCOL_ERROR,
-                            f"line exceeds {max_bytes} bytes (line_too_long)")
+                raise _line_too_long(max_bytes)
 
             try:
                 chunk, eof = handle.read(max_bytes + 1)
