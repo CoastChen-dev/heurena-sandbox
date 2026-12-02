@@ -373,6 +373,9 @@ class Handlers:
             if newline >= 0:
                 raw = bytes(pending[:newline])
                 del pending[:newline + 1]
+                if len(raw) > max_bytes:
+                    raise Reply(rpc_client.ERR_PROTOCOL_ERROR,
+                                f"line exceeds {max_bytes} bytes (line_too_long)")
                 return self._decode_line(name, raw), False
 
             if len(pending) > max_bytes:
